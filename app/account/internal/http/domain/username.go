@@ -2,18 +2,17 @@ package domain
 
 import (
 	"context"
-
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
 )
 
 type UsernameDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo AccountRepo
 }
 
-func NewUsernameDomain(logger log.Logger, repo AccountRepo) (do *UsernameDomain) {
+func NewUsernameDomain(logger *slog.Logger, repo AccountRepo) (do *UsernameDomain) {
 	do = &UsernameDomain{
-		log:  log.NewHelper(log.With(logger, "module", "account/http/domain/username")),
+		log:  logger.With("module", "account/http/domain/username"),
 		repo: repo,
 	}
 

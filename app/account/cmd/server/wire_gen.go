@@ -7,8 +7,7 @@
 package main
 
 import (
-	"github.com/go-kratos/kratos/v2"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	biz2 "github.com/go-pantheon/lares/app/account/internal/admin/biz"
 	data3 "github.com/go-pantheon/lares/app/account/internal/admin/data"
@@ -20,11 +19,12 @@ import (
 	"github.com/go-pantheon/lares/app/account/internal/http/domain"
 	"github.com/go-pantheon/lares/app/account/internal/http/service/v1"
 	"github.com/go-pantheon/lares/app/account/internal/server"
+	"log/slog"
 )
 
 // Injectors from wire.go:
 
-func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, platform *conf.Platform, logger log.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, platform *conf.Platform, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
 	dataData, cleanup, err := data.NewData(confData)
 	if err != nil {
 		return nil, nil, err
@@ -67,7 +67,7 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(logger, httpServer, grpcServer, healthServer, label, registrar)
+	app := newApp(httpServer, grpcServer, healthServer, label, registrar, logger)
 	return app, func() {
 		cleanup()
 	}, nil

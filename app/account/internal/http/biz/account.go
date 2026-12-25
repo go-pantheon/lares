@@ -2,13 +2,13 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/lares/app/account/internal/http/domain"
 )
 
 type AccountUseCase struct {
-	log *log.Helper
+	log *slog.Logger
 
 	accountdo  *domain.AccountDomain
 	usernamedo *domain.UsernameDomain
@@ -17,14 +17,14 @@ type AccountUseCase struct {
 	facebookdo *domain.FacebookDomain
 }
 
-func NewAccountUseCase(logger log.Logger, acc *domain.AccountDomain,
+func NewAccountUseCase(logger *slog.Logger, acc *domain.AccountDomain,
 	name *domain.UsernameDomain,
 	gg *domain.GoogleDomain,
 	ap *domain.AppleDomain,
 	fb *domain.FacebookDomain,
 ) (uc *AccountUseCase, err error) {
 	uc = &AccountUseCase{
-		log:        log.NewHelper(log.With(logger, "module", "account/http/biz/account")),
+		log:        logger.With("module", "account/http/biz/account"),
 		accountdo:  acc,
 		usernamedo: name,
 		googledo:   gg,

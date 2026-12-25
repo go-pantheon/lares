@@ -2,8 +2,8 @@ package v1
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/lares/app/notice/internal/http/biz"
 	v1 "github.com/go-pantheon/lares/gen/api/server/notice/interface/notice/v1"
 )
@@ -11,13 +11,13 @@ import (
 type NoticeInterface struct {
 	v1.UnimplementedNoticeInterfaceServer
 
-	log *log.Helper
+	log *slog.Logger
 	uc  *biz.NoticeUseCase
 }
 
-func NewNoticeInterface(logger log.Logger, uc *biz.NoticeUseCase) *NoticeInterface {
+func NewNoticeInterface(logger *slog.Logger, uc *biz.NoticeUseCase) *NoticeInterface {
 	return &NoticeInterface{
-		log: log.NewHelper(log.With(logger, "module", "notice/interface/v1/notice")),
+		log: logger.With("module", "notice/interface/v1/notice"),
 		uc:  uc,
 	}
 }
@@ -30,7 +30,7 @@ func (s *NoticeInterface) NoticeList(ctx context.Context, req *v1.NoticeListRequ
 
 	list, err := s.uc.NoticeList(ctx)
 	if err != nil {
-		s.log.WithContext(ctx).Errorf("[NoticeInterface.NoticeList] 失败: %v", err)
+		s.log.ErrorContext(ctx, "[NoticeInterface.NoticeList] 失败", "error", err)
 		return reply, nil
 	}
 

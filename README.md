@@ -6,7 +6,7 @@
 <p align="center">
 <a href="https://github.com/go-pantheon/lares/actions"><img src="https://github.com/go-pantheon/lares/workflows/Go/badge.svg" alt="Build Status"></a>
 <a href="https://github.com/go-pantheon/lares/releases"><img src="https://img.shields.io/github/v/release/go-pantheon/lares" alt="Latest Release"></a>
-<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v2.8.4-blue" alt="Kratos"></a>
+<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v3.0.0-blue" alt="Kratos"></a>
 <a href="https://pkg.go.dev/github.com/go-pantheon/lares"><img src="https://pkg.go.dev/badge/github.com/go-pantheon/lares" alt="GoDoc"></a>
 <a href="https://goreportcard.com/report/github.com/go-pantheon/lares"><img src="https://goreportcard.com/badge/github.com/go-pantheon/lares" alt="Go Report Card"></a>
 <a href="https://github.com/go-pantheon/lares/blob/main/LICENSE"><img src="https://img.shields.io/github/license/go-pantheon/lares" alt="License"></a>
@@ -330,8 +330,8 @@ Lares uses the following core technologies:
 
 | Technology/Component | Purpose                      | Version  |
 | -------------------- | ---------------------------- | -------- |
-| **Go**               | Primary development language | 1.24+    |
-| **go-kratos**        | Microservice framework       | v2.8.4   |
+| **Go**               | Primary development language | 1.27.5+    |
+| **go-kratos**        | Microservice framework       | v3.0.0   |
 | **gRPC**             | Inter-service communication  | v1.73.0  |
 | **Protobuf**         | Data serialization           | v1.36.6  |
 | **etcd**             | Service discovery & registry | v3.6.1   |
@@ -346,7 +346,7 @@ Lares uses the following core technologies:
 
 ### Requirements
 
-- **Go 1.24+** - Primary development language
+- **Go 1.27.5+** - Primary development language
 - **PostgreSQL 13+** - Main database
 - **etcd 3.5+** - Service discovery and configuration center
 - **protoc** - Protocol Buffers compiler
@@ -590,3 +590,7 @@ This project is open sourced under the [MIT License](https://github.com/go-panth
 
 🏛️ _Part of the go-pantheon ecosystem_ 🏛️
 </div>
+
+## Development checks
+
+Run `python3 -B tools/check.py quick` from the repository root. See [check prerequisites and commands](docs/conventions.md) and [repository layout](docs/architecture.md).

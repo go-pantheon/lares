@@ -4,13 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/errors"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/xid"
 	"github.com/go-pantheon/lares/app/account/internal/admin/biz"
 	"github.com/go-pantheon/lares/app/account/internal/data"
@@ -19,6 +17,9 @@ import (
 const (
 	minQaAccountId = 1
 	maxQaAccountId = 1000
+
+	accountSelect  = "SELECT account_id, username, apple, google, register_ip, last_login_ip, channel, state, created_at, updated_at FROM accounts"
+	accountByIDSQL = accountSelect + " WHERE account_id = $1"
 )
 
 type Account struct {
@@ -58,37 +59,28 @@ var _ biz.AccountRepo = (*accountData)(nil)
 
 type accountData struct {
 	data *data.Data
-	log  *log.Helper
+	log  *slog.Logger
 }
 
-func NewAccountData(data *data.Data, logger log.Logger) biz.AccountRepo {
+func NewAccountData(data *data.Data, logger *slog.Logger) biz.AccountRepo {
 	return &accountData{
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "account/admin/data/account")),
+		log:  logger.With("module", "account/admin/data/account"),
+	}
+}
+
+func (po *Account) scanTargets() []any {
+	return []any{
+		&po.Id, &po.Name, &po.Apple, &po.Google, &po.RegisterIp, &po.LastLoginIp,
+		&po.Channel, &po.State, &po.CreatedAt, &po.UpdatedAt,
 	}
 }
 
 func (d *accountData) GetById(ctx context.Context, id int64) (*biz.Account, error) {
-	po := Account{Id: id}
+	var po Account
 
-	fb := pg.NewSelectSQLFieldBuilder()
-	fb.Append("id", &po.Id)
-	fb.Append("name", &po.Name)
-	fb.Append("apple", &po.Apple)
-	fb.Append("google", &po.Google)
-	fb.Append("register_ip", &po.RegisterIp)
-	fb.Append("last_login_ip", &po.LastLoginIp)
-	fb.Append("channel", &po.Channel)
-	fb.Append("state", &po.State)
-	fb.Append("created_at", &po.CreatedAt)
-	fb.Append("updated_at", &po.UpdatedAt)
-
-	fieldSql, values := fb.Build()
-
-	sqlStr := fmt.Sprintf("SELECT %s FROM accounts WHERE id = $1", fieldSql)
-
-	row := d.data.Pdb.QueryRowContext(ctx, sqlStr, id)
-	if err := row.Scan(values...); err != nil {
+	row := d.data.Pdb.QueryRowContext(ctx, accountByIDSQL, id)
+	if err := row.Scan(po.scanTargets()...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, xerrors.APINotFound("id=%d", id)
 		}
@@ -100,23 +92,9 @@ func (d *accountData) GetById(ctx context.Context, id int64) (*biz.Account, erro
 }
 
 func (d *accountData) GetList(ctx context.Context, index, size int64, cond *biz.Account) ([]*biz.Account, error) {
-	fb := pg.NewSelectSQLFieldBuilder()
-	fb.Append("id", nil)
-	fb.Append("name", nil)
-	fb.Append("apple", nil)
-	fb.Append("google", nil)
-	fb.Append("register_ip", nil)
-	fb.Append("last_login_ip", nil)
-	fb.Append("channel", nil)
-	fb.Append("state", nil)
-	fb.Append("created_at", nil)
-	fb.Append("updated_at", nil)
+	query, args := accountListSQL(index, size, cond)
 
-	fieldSql, _ := fb.Build()
-
-	sqlStr := fmt.Sprintf("SELECT %s FROM accounts LIMIT $1 OFFSET $2", fieldSql)
-
-	rows, err := d.data.Pdb.QueryContext(ctx, sqlStr, size, index)
+	rows, err := d.data.Pdb.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, xerrors.APIDBFailed("cond=%+v", cond).WithCause(err)
 	}
@@ -127,11 +105,7 @@ func (d *accountData) GetList(ctx context.Context, index, size int64, cond *biz.
 
 	for rows.Next() {
 		po := &Account{}
-		if err := rows.Scan(
-			&po.Id, &po.Name, &po.Apple,
-			&po.Google, &po.RegisterIp, &po.LastLoginIp,
-			&po.Channel, &po.State, &po.CreatedAt,
-			&po.UpdatedAt); err != nil {
+		if err := rows.Scan(po.scanTargets()...); err != nil {
 			return nil, xerrors.APIDBFailed("cond=%+v", cond).WithCause(err)
 		}
 
@@ -143,15 +117,17 @@ func (d *accountData) GetList(ctx context.Context, index, size int64, cond *biz.
 		bos = append(bos, bo)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, xerrors.APIDBFailed("cond=%+v", cond).WithCause(err)
+	}
+
 	return bos, nil
 }
 
 func (d *accountData) Count(ctx context.Context, cond *biz.Account) (count int64, err error) {
-	whereSql, values := whereDB(1, cond)
+	query, args := accountCountSQL(cond)
 
-	sqlStr := fmt.Sprintf("SELECT COUNT(*) FROM accounts WHERE %s", whereSql)
-
-	row := d.data.Pdb.QueryRowContext(ctx, sqlStr, values...)
+	row := d.data.Pdb.QueryRowContext(ctx, query, args...)
 	if err := row.Scan(&count); err != nil {
 		return 0, xerrors.APIDBFailed("cond=%+v", cond).WithCause(err)
 	}
@@ -159,34 +135,41 @@ func (d *accountData) Count(ctx context.Context, cond *biz.Account) (count int64
 	return count, nil
 }
 
-func whereDB(index int64, cond *biz.Account) (string, []any) {
-	b := strings.Builder{}
+func accountListSQL(index, size int64, cond *biz.Account) (string, []any) {
+	where, args := accountWhere(cond)
+	page := fmt.Sprintf(" ORDER BY account_id LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
 
-	b.WriteString(fmt.Sprintf("`id` < $%d OR `id` > $%d", index, index+1))
+	return accountSelect + where + page, append(args, size, index)
+}
 
-	values := []any{minQaAccountId, maxQaAccountId}
+func accountCountSQL(cond *biz.Account) (string, []any) {
+	where, args := accountWhere(cond)
+
+	return "SELECT COUNT(*) FROM accounts" + where, args
+}
+
+func accountWhere(cond *biz.Account) (string, []any) {
+	where := " WHERE (account_id < $1 OR account_id > $2)"
+	args := []any{minQaAccountId, maxQaAccountId}
 
 	if cond == nil {
-		return b.String(), values
+		return where, args
 	}
 
-	if len(cond.AppleId) > 0 {
-		b.WriteString(fmt.Sprintf(" AND `apple` = $%d", index+2))
-
-		values = append(values, cond.AppleId)
+	if cond.AppleId != "" {
+		args = append(args, cond.AppleId)
+		where += fmt.Sprintf(" AND apple = $%d", len(args))
 	}
 
-	if len(cond.GoogleId) > 0 {
-		b.WriteString(fmt.Sprintf(" AND `google` = $%d", index+3))
-
-		values = append(values, cond.GoogleId)
+	if cond.GoogleId != "" {
+		args = append(args, cond.GoogleId)
+		where += fmt.Sprintf(" AND google = $%d", len(args))
 	}
 
-	if len(cond.Name) > 0 {
-		b.WriteString(fmt.Sprintf(" AND `name` LIKE $%d", index+4))
-
-		values = append(values, cond.Name)
+	if cond.Name != "" {
+		args = append(args, cond.Name)
+		where += fmt.Sprintf(" AND username LIKE $%d", len(args))
 	}
 
-	return b.String(), values
+	return where, args
 }

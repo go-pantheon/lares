@@ -2,10 +2,10 @@ package v1
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xid"
 	"github.com/go-pantheon/lares/app/account/internal/http/biz"
@@ -21,13 +21,13 @@ const (
 type AccountInterface struct {
 	v1.UnimplementedAccountInterfaceServer
 
-	log *log.Helper
+	log *slog.Logger
 	ac  *biz.AccountUseCase
 }
 
-func NewAccountInterface(logger log.Logger, ac *biz.AccountUseCase) *AccountInterface {
+func NewAccountInterface(logger *slog.Logger, ac *biz.AccountUseCase) *AccountInterface {
 	return &AccountInterface{
-		log: log.NewHelper(log.With(logger, "module", "account/interface/account/v1")),
+		log: logger.With("module", "account/interface/account/v1"),
 		ac:  ac,
 	}
 }

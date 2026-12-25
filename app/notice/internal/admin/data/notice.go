@@ -3,9 +3,9 @@ package data
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/lares/app/notice/internal/admin/biz"
@@ -28,13 +28,13 @@ type Notice struct {
 
 type noticeData struct {
 	data *data.Data
-	log  *log.Helper
+	log  *slog.Logger
 }
 
-func NewNoticeData(data *data.Data, logger log.Logger) (biz.NoticeRepo, error) {
+func NewNoticeData(data *data.Data, logger *slog.Logger) (biz.NoticeRepo, error) {
 	r := &noticeData{
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "notice/admin/data/notice")),
+		log:  logger.With("module", "notice/admin/data/notice"),
 	}
 
 	return r, nil

@@ -52,3 +52,10 @@ vulcan/fixtures/outputs/
 .claude*
 
 .actrc
+
+# Local checks
+/artifacts/
+/.worktrees/
+.env
+.env.*
+__pycache__/

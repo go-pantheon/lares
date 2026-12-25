@@ -2,9 +2,8 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 	"time"
-
-	"github.com/go-kratos/kratos/v2/log"
 )
 
 type Account struct {
@@ -27,14 +26,14 @@ type AccountRepo interface {
 }
 
 type AccountUseCase struct {
-	log *log.Helper
+	log *slog.Logger
 
 	repo AccountRepo
 }
 
-func NewAccountUseCase(accountRepo AccountRepo, logger log.Logger) *AccountUseCase {
+func NewAccountUseCase(accountRepo AccountRepo, logger *slog.Logger) *AccountUseCase {
 	return &AccountUseCase{
-		log:  log.NewHelper(log.With(logger, "module", "account/admin/biz/account")),
+		log:  logger.With("module", "account/admin/biz/account"),
 		repo: accountRepo,
 	}
 }

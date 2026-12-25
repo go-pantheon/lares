@@ -7,12 +7,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/errors"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xtime"
@@ -31,7 +31,7 @@ const (
 )
 
 type AppleDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo AccountRepo
 
 	conf      *conf.Apple
@@ -41,9 +41,9 @@ type AppleDomain struct {
 	priKey *ecdsa.PrivateKey
 }
 
-func NewAppleDomain(logger log.Logger, label *conf.Label, c *conf.Platform, repo AccountRepo) (do *AppleDomain, err error) {
+func NewAppleDomain(logger *slog.Logger, label *conf.Label, c *conf.Platform, repo AccountRepo) (do *AppleDomain, err error) {
 	do = &AppleDomain{
-		log:  log.NewHelper(log.With(logger, "module", "account/http/domain/apple")),
+		log:  logger.With("module", "account/http/domain/apple"),
 		conf: proto.Clone(c.Apple).(*conf.Apple),
 		repo: repo,
 	}
@@ -62,7 +62,7 @@ func NewAppleDomain(logger log.Logger, label *conf.Label, c *conf.Platform, repo
 
 	if profile.IsDevStr(label.Profile) {
 		do.priKey, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		do.log.Infof("use mock apple login client")
+		do.log.Info("use mock apple login client")
 
 		return do, nil
 	}
@@ -168,7 +168,7 @@ func (do *AppleDomain) RequestToken(ctx context.Context, code string) (string, e
 
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			do.log.Errorf("close apple auth token response body failed: %v", err)
+			do.log.ErrorContext(ctx, "close apple auth token response body failed", "error", err)
 		}
 	}()
 

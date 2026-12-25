@@ -2,9 +2,8 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 	"time"
-
-	"github.com/go-kratos/kratos/v2/log"
 )
 
 type Notice struct {
@@ -29,14 +28,14 @@ type NoticeRepo interface {
 }
 
 type NoticeUseCase struct {
-	log *log.Helper
+	log *slog.Logger
 
 	repo NoticeRepo
 }
 
-func NewNoticeUseCase(repo NoticeRepo, logger log.Logger) *NoticeUseCase {
+func NewNoticeUseCase(repo NoticeRepo, logger *slog.Logger) *NoticeUseCase {
 	return &NoticeUseCase{
-		log:  log.NewHelper(log.With(logger, "module", "notice/admin/biz/notice")),
+		log:  logger.With("module", "notice/admin/biz/notice"),
 		repo: repo,
 	}
 }

@@ -2,10 +2,10 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
@@ -19,22 +19,22 @@ import (
 )
 
 type GoogleDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo AccountRepo
 
 	conf      *conf.Google
 	validator *idtoken.Validator
 }
 
-func NewGoogleDomain(logger log.Logger, label *conf.Label, c *conf.Platform, repo AccountRepo) (do *GoogleDomain, err error) {
+func NewGoogleDomain(logger *slog.Logger, label *conf.Label, c *conf.Platform, repo AccountRepo) (do *GoogleDomain, err error) {
 	do = &GoogleDomain{
-		log:  log.NewHelper(log.With(logger, "module", "account/interface/domain/google")),
+		log:  logger.With("module", "account/interface/domain/google"),
 		conf: proto.Clone(c.Google).(*conf.Google),
 		repo: repo,
 	}
 
 	if profile.IsDevStr(label.Profile) {
-		do.log.Infof("use mock google login client")
+		do.log.Info("use mock google login client")
 
 		return do, nil
 	}

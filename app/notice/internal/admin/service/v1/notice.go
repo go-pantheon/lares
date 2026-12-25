@@ -2,9 +2,9 @@ package v1
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xtime"
@@ -15,13 +15,13 @@ import (
 type NoticeAdmin struct {
 	adminv1.UnimplementedNoticeAdminServer
 
-	log *log.Helper
+	log *slog.Logger
 	uc  *biz.NoticeUseCase
 }
 
-func NewNoticeAdmin(logger log.Logger, uc *biz.NoticeUseCase) *NoticeAdmin {
+func NewNoticeAdmin(logger *slog.Logger, uc *biz.NoticeUseCase) *NoticeAdmin {
 	return &NoticeAdmin{
-		log: log.NewHelper(log.With(logger, "module", "notice/admin/notice/v1")),
+		log: logger.With("module", "notice/admin/notice/v1"),
 		uc:  uc,
 	}
 }

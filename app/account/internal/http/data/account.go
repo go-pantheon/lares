@@ -4,11 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/errors"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
@@ -78,14 +78,14 @@ type accountData struct {
 	once *sync.Once
 
 	data *data.Data
-	log  *log.Helper
+	log  *slog.Logger
 }
 
-func NewAccountData(data *data.Data, logger log.Logger) (domain.AccountRepo, error) {
+func NewAccountData(data *data.Data, logger *slog.Logger) (domain.AccountRepo, error) {
 	d := &accountData{
 		once: &sync.Once{},
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "account/http/data/account")),
+		log:  logger.With("module", "account/http/data/account"),
 	}
 
 	if err := migrate.Migrate(context.Background(), data.Pdb, "accounts", &Account{}, nil); err != nil {
@@ -110,14 +110,14 @@ func (d *accountData) createQaAccounts(ctx context.Context, num int) error {
 	}
 
 	d.once.Do(func() {
-		d.log.WithContext(ctx).Infof("create qa accounts. id=1~%d", num)
+		d.log.InfoContext(ctx, "create qa accounts", "first_id", 1, "last_id", num)
 
 		for i := minQaAccountId; i <= maxQaAccountId; i++ {
 			username := fmt.Sprintf("%s%d", defaultQAPrefix, i)
 
 			password, err := security.HashPassword(username)
 			if err != nil {
-				d.log.WithContext(ctx).Errorf("hash password failed. err=%v", err)
+				d.log.ErrorContext(ctx, "hash password failed", "error", err)
 				return
 			}
 
@@ -127,7 +127,7 @@ func (d *accountData) createQaAccounts(ctx context.Context, num int) error {
 				PasswordHash: password,
 				DefaultColor: defaultQAColor,
 			}); err != nil {
-				d.log.WithContext(ctx).Errorf("create qa account failed. err=%v", err)
+				d.log.ErrorContext(ctx, "create qa account failed", "error", err)
 				return
 			}
 		}

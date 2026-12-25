@@ -6,7 +6,7 @@
 <p align="center">
 <a href="https://github.com/go-pantheon/lares/actions"><img src="https://github.com/go-pantheon/lares/workflows/Go/badge.svg" alt="构建状态"></a>
 <a href="https://github.com/go-pantheon/lares/releases"><img src="https://img.shields.io/github/v/release/go-pantheon/lares" alt="最新版本"></a>
-<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v2.8.4-blue" alt="Kratos"></a>
+<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v3.0.0-blue" alt="Kratos"></a>
 <a href="https://pkg.go.dev/github.com/go-pantheon/lares"><img src="https://pkg.go.dev/badge/github.com/go-pantheon/lares" alt="GoDoc"></a>
 <a href="https://goreportcard.com/report/github.com/go-pantheon/lares"><img src="https://goreportcard.com/badge/github.com/go-pantheon/lares" alt="Go Report Card"></a>
 <a href="https://github.com/go-pantheon/lares/blob/main/LICENSE"><img src="https://img.shields.io/github/license/go-pantheon/lares" alt="许可证"></a>
@@ -330,8 +330,8 @@ Lares 使用以下核心技术：
 
 | 技术/组件         | 用途         | 版本     |
 | ----------------- | ------------ | -------- |
-| **Go**            | 主要开发语言 | 1.24+    |
-| **go-kratos**     | 微服务框架   | v2.8.4   |
+| **Go**            | 主要开发语言 | 1.27.5+    |
+| **go-kratos**     | 微服务框架   | v3.0.0   |
 | **gRPC**          | 服务间通信   | v1.73.0  |
 | **Protobuf**      | 数据序列化   | v1.36.6  |
 | **etcd**          | 服务发现注册 | v3.6.1   |
@@ -346,7 +346,7 @@ Lares 使用以下核心技术：
 
 ### 环境要求
 
-- **Go 1.24+** - 主要开发语言
+- **Go 1.27.5+** - 主要开发语言
 - **PostgreSQL 13+** - 主数据库
 - **etcd 3.5+** - 服务发现与配置中心
 - **protoc** - Protocol Buffers 编译器

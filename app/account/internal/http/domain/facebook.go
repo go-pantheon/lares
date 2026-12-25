@@ -2,10 +2,10 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
@@ -15,7 +15,7 @@ import (
 )
 
 type FacebookDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo AccountRepo
 
 	conf *conf.Facebook
@@ -23,15 +23,15 @@ type FacebookDomain struct {
 	cli  *http.Client
 }
 
-func NewFacebookDomain(logger log.Logger, label *conf.Label, c *conf.Platform, repo AccountRepo) (do *FacebookDomain, err error) {
+func NewFacebookDomain(logger *slog.Logger, label *conf.Label, c *conf.Platform, repo AccountRepo) (do *FacebookDomain, err error) {
 	do = &FacebookDomain{
-		log:  log.NewHelper(log.With(logger, "module", "account/interface/domain/facebook")),
+		log:  logger.With("module", "account/interface/domain/facebook"),
 		conf: proto.Clone(c.Facebook).(*conf.Facebook),
 		repo: repo,
 	}
 
 	if profile.IsDevStr(label.Profile) {
-		do.log.Infof("use mock facebook login client")
+		do.log.Info("use mock facebook login client")
 		return
 	}
 

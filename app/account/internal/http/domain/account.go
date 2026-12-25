@@ -2,11 +2,10 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/go-kratos/kratos/v2/log"
 )
 
 type ChannelType int32
@@ -49,13 +48,13 @@ type AccountRepo interface {
 }
 
 type AccountDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo AccountRepo
 }
 
-func NewAccountDomain(logger log.Logger, repo AccountRepo) (do *AccountDomain) {
+func NewAccountDomain(logger *slog.Logger, repo AccountRepo) (do *AccountDomain) {
 	do = &AccountDomain{
-		log:  log.NewHelper(log.With(logger, "module", "account/http/domain/account")),
+		log:  logger.With("module", "account/http/domain/account"),
 		repo: repo,
 	}
 

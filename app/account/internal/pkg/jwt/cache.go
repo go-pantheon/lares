@@ -5,13 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/go-kratos/kratos/v2/log"
 )
 
 const (
@@ -58,7 +57,7 @@ func (c *cacheCertGetter) requestCert(ctx context.Context, url string) (*certRes
 
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			log.Errorf("close apple auth token response body failed: %v", err)
+			slog.ErrorContext(ctx, "close apple auth token response body failed", "error", err)
 		}
 	}()
 

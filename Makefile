@@ -13,12 +13,11 @@ init:
 	pre-commit install
 	go install github.com/google/go-licenses@latest
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.1.6
-	go install github.com/google/wire/cmd/wire@latest
 	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
 	go install github.com/envoyproxy/protoc-gen-validate@latest
 	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-	go install github.com/go-kratos/kratos/cmd/protoc-gen-go-http/v2@latest
-	go install github.com/go-kratos/kratos/cmd/protoc-gen-go-errors/v2@latest
+	go install github.com/go-kratos/kratos/cmd/protoc-gen-go-http/v3@v3.0.0-20260626125723-668db92c2c00
+	go install github.com/go-kratos/kratos/cmd/protoc-gen-go-errors/v3@v3.0.0-20260626125723-668db92c2c00
 	go install github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2@latest
 
 .PHONY: generate
@@ -33,7 +32,9 @@ version:
 .PHONY: wire
 # Generate wire
 wire:
-	@find app -type d -depth 1 -print | xargs -L 1 bash -c 'echo "wire: $$0" && cd "$$0" && $(MAKE) wire'
+	@mkdir -p bin
+	GOWORK=off go build -mod=readonly -modfile=tools/wire.mod -o bin/wire github.com/google/wire/cmd/wire
+	GOWORK=off ./bin/wire $(or $(WIRE_TARGET),./app/*/cmd/server)
 
 .PHONY: proto
 # Generate internal proto struct

@@ -2,45 +2,44 @@ package v1
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 
-	"github.com/go-kratos/kratos/v2/errors"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/lares/app/account/internal/admin/biz"
-	"github.com/go-pantheon/lares/app/account/internal/pkg/i64"
 	adminv1 "github.com/go-pantheon/lares/gen/api/server/account/admin/account/v1"
 )
 
 type AccountAdmin struct {
 	adminv1.UnimplementedAccountAdminServer
 
-	log *log.Helper
+	log *slog.Logger
 	ac  *biz.AccountUseCase
 }
 
-func NewAccountAdmin(logger log.Logger, ac *biz.AccountUseCase) *AccountAdmin {
+func NewAccountAdmin(logger *slog.Logger, ac *biz.AccountUseCase) *AccountAdmin {
 	return &AccountAdmin{
-		log: log.NewHelper(log.With(logger, "module", "account/admin/account/v1")),
+		log: logger.With("module", "account/admin/account/v1"),
 		ac:  ac,
 	}
 }
 
-func (s *AccountAdmin) GetList(ctx context.Context, req *adminv1.ListRequest) (reply *adminv1.ListResponse, err error) {
-	cond, page, pageSize, err := buildListCond(req)
+func (s *AccountAdmin) List(ctx context.Context, req *adminv1.ListRequest) (reply *adminv1.ListResponse, err error) {
+	cond, offset, pageSize, err := buildListCond(req)
 	if err != nil {
 		return nil, err
 	}
 
-	accounts, count, err := s.ac.GetList(ctx, i64.Max(page-1, 0)*pageSize, pageSize, cond)
+	accounts, count, err := s.ac.GetList(ctx, offset, pageSize, cond)
 	if err != nil {
 		return nil, err
 	}
 
 	reply = &adminv1.ListResponse{
 		Code:     http.StatusOK,
-		Accounts: make([]*adminv1.AccountProto, 0, count),
+		Accounts: make([]*adminv1.AccountProto, 0, len(accounts)),
 		Total:    count,
 	}
 
@@ -61,7 +60,7 @@ func buildListCond(req *adminv1.ListRequest) (cond *biz.Account, start, limit in
 	cond = &biz.Account{}
 
 	if req.Condition == nil {
-		return nil, 0, 0, nil
+		return nil, start, limit, nil
 	}
 
 	if len(req.Condition.Name) > 0 {
@@ -81,7 +80,11 @@ func buildListCond(req *adminv1.ListRequest) (cond *biz.Account, start, limit in
 
 func (s *AccountAdmin) GetById(ctx context.Context, req *adminv1.GetByIdRequest) (*adminv1.GetByIdResponse, error) {
 	o, err := s.ac.GetById(ctx, req.Id)
-	if err != nil && !errors.IsNotFound(err) {
+	if errors.IsNotFound(err) {
+		return &adminv1.GetByIdResponse{}, nil
+	}
+
+	if err != nil {
 		return nil, err
 	}
 

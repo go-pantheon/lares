@@ -3,10 +3,10 @@ package data
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/errors"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/data/db/pg/migrate"
 	"github.com/go-pantheon/lares/app/notice/internal/data"
@@ -35,13 +35,13 @@ func noticePo2bo(in *Notice) (out *biz.Notice) {
 
 type noticeData struct {
 	data *data.Data
-	log  *log.Helper
+	log  *slog.Logger
 }
 
-func NewNoticeData(data *data.Data, logger log.Logger) (biz.NoticeRepo, error) {
+func NewNoticeData(data *data.Data, logger *slog.Logger) (biz.NoticeRepo, error) {
 	r := &noticeData{
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "account/interface/data/notice")),
+		log:  logger.With("module", "account/interface/data/notice"),
 	}
 
 	if err := migrate.Migrate(context.Background(), data.Pdb, "notices", &Notice{}, map[string]string{}); err != nil {
