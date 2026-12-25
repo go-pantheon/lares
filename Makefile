@@ -41,7 +41,7 @@ stop:
 version build start stop:
 	@set -e; for service in $(TARGETS); do \
 		echo "$@: $$service"; \
-		$(MAKE) -C "$$service" $@; \
+		(cd "$$service" && $(MAKE) $@); \
 	done
 
 .PHONY: wire
