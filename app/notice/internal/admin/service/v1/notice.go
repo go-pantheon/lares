@@ -8,6 +8,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xtime"
+	"github.com/go-pantheon/lares/app/internal/pagination"
 	"github.com/go-pantheon/lares/app/notice/internal/admin/biz"
 	adminv1 "github.com/go-pantheon/lares/gen/api/server/notice/admin/notice/v1"
 )
@@ -107,9 +108,7 @@ func buildGetListCond(req *adminv1.GetListRequest) (start, limit int64, err erro
 		return 0, 0, xerrors.APIPageParamInvalid("page size too large")
 	}
 
-	start, limit = profile.PageStartLimit(req.Page, req.PageSize)
-
-	return start, limit, nil
+	return pagination.StartLimit(req.Page, req.PageSize)
 }
 
 func noticeBo2dto(bo *biz.Notice) *adminv1.NoticeProto {

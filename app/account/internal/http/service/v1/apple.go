@@ -8,7 +8,6 @@ import (
 	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/ip"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/lares/app/account/internal/http/domain"
 	"github.com/go-pantheon/lares/app/account/internal/pkg/security"
 	v1 "github.com/go-pantheon/lares/gen/api/server/account/interface/account/v1"
 	"github.com/pkg/errors"
@@ -69,22 +68,16 @@ func (s *AccountInterface) appleIdLogin(ctx context.Context, appleId string, col
 }
 
 func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.AppleLoginCallbackRequest) (*v1.AppleLoginCallbackResponse, error) {
-	var (
-		reply = &v1.AppleLoginCallbackResponse{}
-		err   error
-	)
-
 	request, hasRequest := http.RequestFromServerContext(ctx)
 	writer, hasWriter := http.ResponseWriterFromServerContext(ctx)
 
 	if !hasRequest || !hasWriter {
 		s.log.ErrorContext(ctx, "apple callback requires an HTTP transport")
-		return reply, nil
+		return &v1.AppleLoginCallbackResponse{}, nil
 	}
 
 	if len(req.Error) > 0 {
-		s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_APPLE, errors.New(req.Error))
-		return reply, nil
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_APPLE, errors.New(req.Error)), nil
 	}
 
 	var (
@@ -92,47 +85,41 @@ func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.Apple
 		state = strings.TrimSpace(req.State)
 	)
 
-	var (
-		account    *domain.Account
-		isRegister bool
-		info       *v1.LoginInfo
-		k          string
-	)
-
 	if len(code) == 0 {
-		s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_PARAM, errors.New("code is empty"))
-		return reply, nil
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_PARAM, errors.New("code is empty")), nil
 	}
 
-	if account, isRegister, err = s.ac.LoginByAppleCode(ctx, code, ip.GetClientIP(ctx)); err != nil {
+	account, isRegister, err := s.ac.LoginByAppleCode(ctx, code, ip.GetClientIP(ctx))
+	if err != nil {
+		errCode := v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED
 		if errors.Is(err, xerrors.ErrAPIPlatformAuthFailed) {
-			s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_TOKEN, err)
-		} else {
-			s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED, err)
+			errCode = v1.AppleLoginCallbackResponse_CODE_ERR_TOKEN
 		}
 
-		return reply, nil
+		return s.appleCallbackFail(ctx, writer, request, errCode, err), nil
 	}
 
-	if info, err = s.genLoginInfo(ctx, account, isRegister, state, ""); err != nil {
-		s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED, err)
-		return reply, nil
+	info, err := s.genLoginInfo(ctx, account, isRegister, state, "")
+	if err != nil {
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED, err), nil
 	}
 
-	if k, err = encryptLoginInfo(info); err != nil {
-		s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED, err)
-		return reply, nil
+	k, err := encryptLoginInfo(info)
+	if err != nil {
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED, err), nil
 	}
 
 	gohttp.Redirect(writer, request, _callback+"?k="+k, gohttp.StatusSeeOther)
 
-	return reply, nil
+	return &v1.AppleLoginCallbackResponse{}, nil
 }
 
-func (s *AccountInterface) appleCallbackFail(ctx context.Context, writer gohttp.ResponseWriter, request *gohttp.Request, errCode v1.AppleLoginCallbackResponse_Code, err error) {
+func (s *AccountInterface) appleCallbackFail(ctx context.Context, writer gohttp.ResponseWriter, request *gohttp.Request, errCode v1.AppleLoginCallbackResponse_Code, err error) *v1.AppleLoginCallbackResponse {
 	code := errCode.String()
 	s.log.ErrorContext(ctx, "apple failed callback", "code", code, "error", err)
 	gohttp.Redirect(writer, request, _callback+"?e="+code, gohttp.StatusSeeOther)
+
+	return &v1.AppleLoginCallbackResponse{Code: errCode}
 }
 
 func encryptLoginInfo(info *v1.LoginInfo) (string, error) {

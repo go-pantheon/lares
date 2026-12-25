@@ -9,6 +9,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/lares/app/account/internal/admin/biz"
+	"github.com/go-pantheon/lares/app/internal/pagination"
 	adminv1 "github.com/go-pantheon/lares/gen/api/server/account/admin/account/v1"
 )
 
@@ -55,7 +56,10 @@ func buildListCond(req *adminv1.ListRequest) (cond *biz.Account, start, limit in
 		return nil, 0, 0, xerrors.APIPageParamInvalid("page size <= %d", profile.MaxPageSize)
 	}
 
-	start, limit = profile.PageStartLimit(req.Page, req.PageSize)
+	start, limit, err = pagination.StartLimit(req.Page, req.PageSize)
+	if err != nil {
+		return nil, 0, 0, err
+	}
 
 	cond = &biz.Account{}
 

@@ -13,6 +13,7 @@ import (
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	accountv1 "github.com/go-pantheon/lares/gen/api/server/account/interface/account/v1"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func TestAppleCallbackRejectionAfterContextWrapping(t *testing.T) {
@@ -51,6 +52,10 @@ func TestAppleCallbackRejectionAfterContextWrapping(t *testing.T) {
 
 			require.Equal(t, http.StatusSeeOther, rec.Code)
 			require.Equal(t, _callback+"?e="+tt.code, rec.Header().Get("Location"))
+
+			out := new(accountv1.AppleLoginCallbackResponse)
+			require.NoError(t, protojson.Unmarshal(rec.Body.Bytes(), out))
+			require.Equal(t, tt.code, out.GetCode().String())
 			require.Contains(t, logs.String(), `"code":"`+tt.code+`"`)
 		})
 	}
