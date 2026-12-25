@@ -7,31 +7,11 @@ import (
 	"time"
 
 	"github.com/go-kratos/kratos/v3/errors"
-	"github.com/go-pantheon/fabrica-util/data/db/pg"
-	"github.com/go-pantheon/fabrica-util/data/db/pg/migrate"
 	"github.com/go-pantheon/lares/app/notice/internal/data"
 	"github.com/go-pantheon/lares/app/notice/internal/http/biz"
 )
 
 var _ biz.NoticeRepo = (*noticeData)(nil)
-
-type Notice struct {
-	Title     string
-	Content   string
-	StartTime time.Time
-	EndTime   time.Time
-}
-
-func noticePo2bo(in *Notice) (out *biz.Notice) {
-	out = &biz.Notice{
-		Title:     in.Title,
-		Content:   in.Content,
-		StartTime: in.StartTime,
-		EndTime:   in.EndTime,
-	}
-
-	return
-}
 
 type noticeData struct {
 	data *data.Data
@@ -39,51 +19,39 @@ type noticeData struct {
 }
 
 func NewNoticeData(data *data.Data, logger *slog.Logger) (biz.NoticeRepo, error) {
-	r := &noticeData{
+	if err := data.EnsureNotices(context.Background()); err != nil {
+		return nil, err
+	}
+
+	return &noticeData{
 		data: data,
-		log:  logger.With("module", "account/interface/data/notice"),
-	}
-
-	if err := migrate.Migrate(context.Background(), data.Pdb, "notices", &Notice{}, map[string]string{}); err != nil {
-		return nil, errors.InternalServer("notice.NewNoticeData", "db mirgrate failed. table=notices").WithCause(err)
-	}
-
-	return r, nil
+		log:  logger.With("module", "notice/http/data/notice"),
+	}, nil
 }
 
 func (d *noticeData) NoticeList(ctx context.Context, now time.Time) ([]*biz.Notice, error) {
-	fb := pg.NewSelectSQLFieldBuilder()
-	fb.Append("title", nil)
-	fb.Append("content", nil)
-	fb.Append("start_time", nil)
-	fb.Append("end_time", nil)
+	const query = "SELECT title, content, start_time, end_time FROM notices WHERE start_time <= $1 AND end_time >= $1" + data.NoticeOrder
 
-	fieldSql, _ := fb.Build()
-
-	sqlStr := fmt.Sprintf("SELECT %s FROM notices WHERE start_time<=$	1 AND end_time>=$2 ORDER BY sort DESC, end_time DESC, start_time DESC", fieldSql)
-
-	rows, err := d.data.Pdb.QueryContext(ctx, sqlStr, now, now)
+	rows, err := d.data.Pdb.QueryContext(ctx, query, now)
 	if err != nil {
 		return nil, errors.InternalServer("notice.NoticeList", fmt.Sprintf("now<%s>", now)).WithCause(err)
 	}
-
 	defer rows.Close()
 
-	var pos []*Notice
+	list := make([]*biz.Notice, 0)
 
 	for rows.Next() {
-		po := &Notice{}
-		if err := rows.Scan(&po.Title, &po.Content, &po.StartTime, &po.EndTime); err != nil {
+		n := &biz.Notice{}
+		if err := rows.Scan(&n.Title, &n.Content, &n.StartTime, &n.EndTime); err != nil {
 			return nil, errors.InternalServer("notice.NoticeList", fmt.Sprintf("now<%s>", now)).WithCause(err)
 		}
 
-		pos = append(pos, po)
+		list = append(list, n)
 	}
 
-	bos := make([]*biz.Notice, 0, len(pos))
-	for _, po := range pos {
-		bos = append(bos, noticePo2bo(po))
+	if err := rows.Err(); err != nil {
+		return nil, errors.InternalServer("notice.NoticeList", fmt.Sprintf("now<%s>", now)).WithCause(err)
 	}
 
-	return bos, nil
+	return list, nil
 }

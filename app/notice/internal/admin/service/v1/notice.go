@@ -54,7 +54,7 @@ func (s *NoticeAdmin) GetList(ctx context.Context, req *adminv1.GetListRequest) 
 
 	reply := &adminv1.GetListResponse{
 		Code:  http.StatusOK,
-		List:  make([]*adminv1.NoticeProto, 0, count),
+		List:  make([]*adminv1.NoticeProto, 0, len(bos)),
 		Total: count,
 	}
 
@@ -142,6 +142,10 @@ func noticeDto2Bo(dto *adminv1.NoticeProto) *biz.Notice {
 }
 
 func checkParam(dto *adminv1.NoticeProto) error {
+	if dto == nil {
+		return xerrors.APIParamInvalid("item is required")
+	}
+
 	if dto.Title == "" {
 		return xerrors.APIParamInvalid("title is empty")
 	}

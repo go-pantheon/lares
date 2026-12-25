@@ -2,29 +2,14 @@ package data
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/lares/app/notice/internal/admin/biz"
 	"github.com/go-pantheon/lares/app/notice/internal/data"
 )
 
 var _ biz.NoticeRepo = (*noticeData)(nil)
-
-type Notice struct {
-	Id        int64     `gorm:"primarykey;autoIncrement"`
-	Title     string    `gorm:"not null;default:''"`
-	Content   string    `gorm:"not null;default:'';type:text"`
-	Sort      int64     `gorm:"not null;default:0"`
-	StartTime time.Time `gorm:"not null"`
-	EndTime   time.Time `gorm:"not null"`
-
-	CreatedAt time.Time
-	UpdatedAt time.Time
-}
 
 type noticeData struct {
 	data *data.Data
@@ -32,6 +17,10 @@ type noticeData struct {
 }
 
 func NewNoticeData(data *data.Data, logger *slog.Logger) (biz.NoticeRepo, error) {
+	if err := data.EnsureNotices(context.Background()); err != nil {
+		return nil, err
+	}
+
 	r := &noticeData{
 		data: data,
 		log:  logger.With("module", "notice/admin/data/notice"),
@@ -40,80 +29,73 @@ func NewNoticeData(data *data.Data, logger *slog.Logger) (biz.NoticeRepo, error)
 	return r, nil
 }
 
+const selectNotices = "SELECT " + data.NoticeColumns + " FROM notices"
+
+func scanNotice(row interface{ Scan(...any) error }) (*biz.Notice, error) {
+	n := &biz.Notice{}
+	if err := row.Scan(&n.Id, &n.Title, &n.Content, &n.Sort, &n.StartTime, &n.EndTime, &n.CreatedAt, &n.UpdatedAt); err != nil {
+		return nil, err
+	}
+
+	return n, nil
+}
+
 func (d *noticeData) GetList(ctx context.Context, index, size int64) ([]*biz.Notice, error) {
-	fb := pg.NewSelectSQLFieldBuilder()
-	fb.Append("title", nil)
-	fb.Append("content", nil)
-	fb.Append("start_time", nil)
-	fb.Append("end_time", nil)
+	const query = selectNotices + data.NoticeOrder + " LIMIT $1 OFFSET $2"
 
-	fieldSql, _ := fb.Build()
+	rows, err := d.data.Pdb.QueryContext(ctx, query, size, index)
+	if err != nil {
+		return nil, xerrors.APIDBFailed("index=%d, size=%d", index, size).WithCause(err)
+	}
+	defer rows.Close()
 
-	sqlStr := fmt.Sprintf("SELECT %s FROM notices LIMIT $1 OFFSET $2 ORDER BY sort DESC, end_time DESC, start_time DESC", fieldSql)
-
-	rows, err := d.data.Pdb.QueryContext(ctx, sqlStr, size, index)
+	list, err := readNotices(rows)
 	if err != nil {
 		return nil, xerrors.APIDBFailed("index=%d, size=%d", index, size).WithCause(err)
 	}
 
-	defer rows.Close()
+	return list, nil
+}
 
-	var pos []*Notice
+type noticeRows interface {
+	Next() bool
+	Scan(...any) error
+	Err() error
+}
+
+func readNotices(rows noticeRows) ([]*biz.Notice, error) {
+	list := make([]*biz.Notice, 0)
 
 	for rows.Next() {
-		po := &Notice{}
-		if err := rows.Scan(&po.Title, &po.Content, &po.StartTime, &po.EndTime); err != nil {
-			return nil, xerrors.APIDBFailed("index=%d, size=%d", index, size).WithCause(err)
+		n, err := scanNotice(rows)
+		if err != nil {
+			return nil, err
 		}
 
-		pos = append(pos, po)
+		list = append(list, n)
 	}
 
-	bos := make([]*biz.Notice, 0, len(pos))
-	for _, po := range pos {
-		bos = append(bos, noticePo2bo(po))
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
-	return bos, nil
+	return list, nil
 }
 
 func (d *noticeData) GetById(ctx context.Context, id int64) (*biz.Notice, error) {
-	po := &Notice{}
-
-	fb := pg.NewSelectSQLFieldBuilder()
-	fb.Append("id", &po.Id)
-	fb.Append("title", &po.Title)
-	fb.Append("content", &po.Content)
-	fb.Append("start_time", &po.StartTime)
-	fb.Append("end_time", &po.EndTime)
-
-	fieldSql, _ := fb.Build()
-
-	sqlStr := fmt.Sprintf("SELECT %s FROM notices WHERE id=$1", fieldSql)
-
-	row := d.data.Pdb.QueryRowContext(ctx, sqlStr, id)
-	if err := row.Scan(&po.Id, &po.Title, &po.Content, &po.StartTime, &po.EndTime); err != nil {
+	n, err := scanNotice(d.data.Pdb.QueryRowContext(ctx, selectNotices+" WHERE id=$1", id))
+	if err != nil {
 		return nil, xerrors.APIDBFailed("id=%d", id).WithCause(err)
 	}
 
-	return noticePo2bo(po), nil
+	return n, nil
 }
 
 func (d *noticeData) UpdateById(ctx context.Context, bo *biz.Notice) error {
-	po := noticeBo2Po(bo)
+	const query = `UPDATE notices SET title=$2, content=$3, sort=$4, start_time=$5, end_time=$6,
+		updated_at=NOW() WHERE id=$1`
 
-	fb := pg.NewUpdateSQLFieldBuilder(2)
-	fb.Append("title", &po.Title)
-	fb.Append("content", &po.Content)
-	fb.Append("start_time", &po.StartTime)
-	fb.Append("end_time", &po.EndTime)
-
-	fieldSql, values := fb.Build()
-	values = pg.AppendValueFirst(values, &po.Id)
-
-	sqlStr := fmt.Sprintf("UPDATE notices SET %s WHERE id=$1", fieldSql)
-
-	result, err := d.data.Pdb.ExecContext(ctx, sqlStr, values...)
+	result, err := d.data.Pdb.ExecContext(ctx, query, bo.Id, bo.Title, bo.Content, bo.Sort, bo.StartTime, bo.EndTime)
 	if err != nil {
 		return xerrors.APIDBFailed("id=%d", bo.Id).WithCause(err)
 	}
@@ -131,30 +113,12 @@ func (d *noticeData) UpdateById(ctx context.Context, bo *biz.Notice) error {
 }
 
 func (d *noticeData) Insert(ctx context.Context, bo *biz.Notice) error {
-	po := noticeBo2Po(bo)
+	const query = `INSERT INTO notices (title, content, sort, start_time, end_time, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING id, created_at, updated_at`
 
-	fb := pg.NewInsertSQLFieldBuilder()
-	fb.Append("title", &po.Title)
-	fb.Append("content", &po.Content)
-	fb.Append("start_time", &po.StartTime)
-	fb.Append("end_time", &po.EndTime)
-
-	fieldSql, argSql, values := fb.Build()
-
-	sqlStr := fmt.Sprintf("INSERT INTO notices (%s) VALUES (%s)", fieldSql, argSql)
-
-	result, err := d.data.Pdb.ExecContext(ctx, sqlStr, values...)
-	if err != nil {
-		return xerrors.APIDBFailed("id=%d", bo.Id).WithCause(err)
-	}
-
-	row, err := result.RowsAffected()
-	if err != nil {
-		return xerrors.APIDBFailed("id=%d", bo.Id).WithCause(err)
-	}
-
-	if row != 1 {
-		return xerrors.APIDBFailed("not affected. id=%d", bo.Id)
+	row := d.data.Pdb.QueryRowContext(ctx, query, bo.Title, bo.Content, bo.Sort, bo.StartTime, bo.EndTime)
+	if err := row.Scan(&bo.Id, &bo.CreatedAt, &bo.UpdatedAt); err != nil {
+		return xerrors.APIDBFailed("insert notice failed").WithCause(err)
 	}
 
 	return nil
@@ -189,36 +153,4 @@ func (d *noticeData) Count(ctx context.Context) (count int64, err error) {
 	}
 
 	return count, nil
-}
-
-func noticePo2bo(in *Notice) (out *biz.Notice) {
-	out = &biz.Notice{
-		Id:        in.Id,
-		Title:     in.Title,
-		Content:   in.Content,
-		Sort:      in.Sort,
-		StartTime: in.StartTime,
-		EndTime:   in.EndTime,
-
-		CreatedAt: in.CreatedAt,
-		UpdatedAt: in.UpdatedAt,
-	}
-
-	return out
-}
-
-func noticeBo2Po(in *biz.Notice) (out *Notice) {
-	out = &Notice{
-		Id:        in.Id,
-		Title:     in.Title,
-		Content:   in.Content,
-		Sort:      in.Sort,
-		StartTime: in.StartTime,
-		EndTime:   in.EndTime,
-
-		CreatedAt: in.CreatedAt,
-		UpdatedAt: in.UpdatedAt,
-	}
-
-	return out
 }

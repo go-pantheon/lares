@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"sync"
 
 	"github.com/go-pantheon/fabrica-kit/trace/tracepg"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
@@ -14,6 +15,9 @@ import (
 type Data struct {
 	Pdb *pg.DB
 	Rdb goredis.UniversalClient
+
+	noticeOnce sync.Once
+	noticeErr  error
 }
 
 func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
