@@ -24,10 +24,25 @@ init:
 # Generate all
 generate: proto api wire
 
-.PHONY: version
+# Only service directories provide a Makefile. Shared packages live in app/internal.
+SERVICES := $(patsubst %/Makefile,%,$(wildcard app/*/Makefile))
+TARGETS := $(if $(app),app/$(app),$(SERVICES))
+
+.PHONY: version build start stop
 # Show the generated version
 version:
-	@find app -type d -depth 1 -print | xargs -L 1 bash -c 'echo "version: $$0" && cd "$$0" && $(MAKE) version'
+# Build all services or select one with app=account
+build:
+# Stop and rebuild before starting services
+start: stop build
+# Stop selected services
+stop:
+
+version build start stop:
+	@set -e; for service in $(TARGETS); do \
+		echo "$@: $$service"; \
+		$(MAKE) -C "$$service" $@; \
+	done
 
 .PHONY: wire
 # Generate wire
@@ -53,33 +68,6 @@ run:
   	echo "error: app must exist. ex: app=account"; \
 	else \
 		echo "run: app/$(app)" && cd app/$(app) && $(MAKE) run; \
-	fi
-
-.PHONY: build
-# Build app execute file. Use app=app_name to build specific service.
-build:
-	@if [ -z "$(app)" ]; then \
-		find app -type d -depth 1 -print | xargs -L 1 bash -c 'echo "build: $$0" && cd "$$0" && $(MAKE) build'; \
-	else \
-		echo "build: app/$(app)" && cd app/$(app) && $(MAKE) build; \
-	fi
-
-.PHONY: start
-# Start all app services. Use app=app_name to start specific service.
-start: stop build
-	@if [ -z "$(app)" ]; then \
-		find app -type d -depth 1 -print | xargs -L 1 bash -c 'echo "start: $$0" && cd "$$0" && $(MAKE) start'; \
-	else \
-		echo "start: app/$(app)" && cd app/$(app) && $(MAKE) start; \
-	fi
-
-.PHONY: stop
-# Stop all app services. Use app=app_name to stop specific service.
-stop:
-	@if [ -z "$(app)" ]; then \
-		find app -type d -depth 1 -print | xargs -L 1 bash -c 'echo "stop: $$0" && cd "$$0" && $(MAKE) stop'; \
-	else \
-		echo "stop: app/$(app)" && cd app/$(app) && $(MAKE) stop; \
 	fi
 
 .PHONY: log
