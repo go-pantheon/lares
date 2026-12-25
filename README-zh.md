@@ -355,15 +355,19 @@ Lares 使用以下核心技术：
 
 ```bash
 # 1. 克隆项目
-git clone https://github.com/go-pantheon/lares.git
+git clone --recurse-submodules https://github.com/go-pantheon/lares.git
 cd lares
 
-# 2. 初始化开发环境
-make init
+# 2. 安装本仓提交钩子
+python3 -B tools/quality.py install
+
+# 如需下载和安装代码生成工具，单独运行 make install-generators
 
 # 3. 安装依赖
 go mod download
 ```
+
+先按[检查说明](docs/conventions.md)准备工具。安装钩子不会下载依赖。使用 `go-licenses` v2.0.1 运行 `python3 -B tools/quality.py licenses` 检查依赖许可证。如需[手动报告](.hack/LICENSE-CHECK.md)，运行 `make license-report`。
 
 ### 配置
 

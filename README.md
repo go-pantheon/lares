@@ -355,11 +355,13 @@ Lares uses the following core technologies:
 
 ```bash
 # 1. Clone the project
-git clone https://github.com/go-pantheon/lares.git
+git clone --recurse-submodules https://github.com/go-pantheon/lares.git
 cd lares
 
-# 2. Initialize development environment
-make init
+# 2. Install repository hooks
+python3 -B tools/quality.py install
+
+# To download and install code generators separately, run make install-generators
 
 # 3. Install dependencies
 go mod download
@@ -594,3 +596,5 @@ This project is open sourced under the [MIT License](https://github.com/go-panth
 ## Development checks
 
 Run `python3 -B tools/check.py quick` from the repository root. See [check prerequisites and commands](docs/conventions.md) and [repository layout](docs/architecture.md).
+
+Run `python3 -B tools/quality.py licenses` with `go-licenses` v2.0.1 to check dependencies. Use `make license-report` for [local reports](.hack/LICENSE-CHECK.md).
