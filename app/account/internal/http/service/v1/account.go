@@ -32,7 +32,7 @@ func NewAccountInterface(logger *slog.Logger, ac *biz.AccountUseCase) *AccountIn
 	}
 }
 
-func (s *AccountInterface) ClientNetHealthy(ctx context.Context, req *v1.DevPingRequest) (*v1.DevPingResponse, error) {
+func (s *AccountInterface) DevPing(ctx context.Context, req *v1.DevPingRequest) (*v1.DevPingResponse, error) {
 	return &v1.DevPingResponse{
 		Message: req.Message,
 		Time:    time.Now().Format(time.RFC3339),

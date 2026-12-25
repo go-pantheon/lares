@@ -84,7 +84,14 @@ func (s *NoticeAdmin) Update(ctx context.Context, req *adminv1.UpdateRequest) (*
 		return nil, err
 	}
 
-	if err := s.uc.Update(ctx, noticeDto2Bo(req.Item)); err != nil {
+	if req.Id <= 0 || (req.Item.Id != 0 && req.Item.Id != req.Id) {
+		return nil, xerrors.APIParamInvalid("invalid notice id")
+	}
+
+	item := noticeDto2Bo(req.Item)
+	item.Id = req.Id
+
+	if err := s.uc.Update(ctx, item); err != nil {
 		return nil, err
 	}
 

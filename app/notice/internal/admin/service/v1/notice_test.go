@@ -4,10 +4,15 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
+	"github.com/go-pantheon/fabrica-net/http/protohttp"
 	"github.com/go-pantheon/lares/app/notice/internal/admin/biz"
 	adminv1 "github.com/go-pantheon/lares/gen/api/server/notice/admin/notice/v1"
 	"github.com/stretchr/testify/require"
@@ -68,4 +73,41 @@ func TestNoticeListCapacity(t *testing.T) {
 	require.Equal(t, 1, cap(reply.List))
 	require.EqualValues(t, 42, reply.List[0].Id)
 	require.EqualValues(t, 7, reply.List[0].Sort)
+}
+
+type updateRepo struct {
+	biz.NoticeRepo
+	ids []int64
+}
+
+func (r *updateRepo) UpdateById(_ context.Context, n *biz.Notice) error {
+	r.ids = append(r.ids, n.Id)
+	return nil
+}
+
+func TestUpdateNoticeRoute(t *testing.T) {
+	t.Parallel()
+
+	repo := &updateRepo{}
+	logger := slog.Default()
+	s := khttp.NewServer(protohttp.JSON)
+	adminv1.RegisterNoticeAdminHTTPServer(s, NewNoticeAdmin(logger, biz.NewNoticeUseCase(repo, logger)))
+
+	put := func(path, fields string) int {
+		body := `{"item":{` + fields + `"title":"title","content":"body","startTime":"10","endTime":"20"}}`
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/admin/notices/"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		res := httptest.NewRecorder()
+		s.ServeHTTP(res, req)
+
+		return res.Code
+	}
+
+	require.Equal(t, http.StatusBadRequest, put("42", `"id":"43",`))
+	require.Equal(t, http.StatusBadRequest, put("0", ""))
+	require.Empty(t, repo.ids)
+	require.Equal(t, http.StatusOK, put("42", ""))
+	require.Equal(t, http.StatusOK, put("43", `"id":"43",`))
+	require.Equal(t, []int64{42, 43}, repo.ids)
 }

@@ -2,13 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-net/http/protohttp"
+	ifacev1 "github.com/go-pantheon/lares/app/account/internal/http/service/v1"
 	api "github.com/go-pantheon/lares/gen/api/server/account/interface/account/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -48,4 +52,23 @@ func TestAccountJSON(t *testing.T) {
 			require.JSONEq(t, tc.want, res.Body.String())
 		})
 	}
+}
+
+func TestAccountDevPing(t *testing.T) {
+	t.Parallel()
+
+	s := khttp.NewServer(protohttp.JSON)
+	api.RegisterAccountInterfaceHTTPServer(s, ifacev1.NewAccountInterface(slog.Default(), nil))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/accounts/v1/dev/ping?message=ping-42", nil)
+	res := httptest.NewRecorder()
+	s.ServeHTTP(res, req)
+
+	require.Equal(t, http.StatusOK, res.Code)
+
+	var reply api.DevPingResponse
+
+	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &reply))
+	require.Equal(t, "ping-42", reply.GetMessage())
+	_, err := time.Parse(time.RFC3339, reply.GetTime())
+	require.NoError(t, err)
 }
