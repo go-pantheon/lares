@@ -189,7 +189,11 @@ func (a *Admission) waitForDrain(ctx context.Context) {
 	select {
 	case <-a.done:
 	case <-ctx.Done():
-		a.fail(ctx.Err())
+		a.mu.Lock()
+		if a.state == "draining" {
+			a.failLocked(ctx.Err())
+		}
+		a.mu.Unlock()
 	}
 }
 

@@ -60,19 +60,18 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 	}
 
 	opts := admission.Registration(label, httpURL, grpcURL)
-	opts = append(opts,
-		kratos.Logger(logger),
-		kratos.Server(health, hs, gs),
-		kratos.Registrar(rr),
-		kratos.BeforeStop(admission.Stop),
-		kratos.StopTimeout(5*time.Second),
-	)
+	opts = append(opts, kratos.Logger(logger))
+	opts = append(opts, admission.Lifecycle(rr, health, hs, gs)...)
 
 	return kratos.New(opts...), cleanup, nil
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	exitOnError(run(os.Args[1:], os.Stdout))
+}
+
+func exitOnError(err error) {
+	if err != nil {
 		// Configuration, transport and database errors may include credentials.
 		slog.Error("account command failed")
 		os.Exit(1)

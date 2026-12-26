@@ -19,6 +19,8 @@ import (
 	"github.com/google/wire"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	etcdclient "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
 )
 
 var ProviderSet = wire.NewSet(NewAdmission, NewHTTPServer, NewGRPCServer, NewRegistrar)
@@ -75,22 +77,34 @@ type registrar struct {
 	mu           sync.Mutex
 	keys         [3]registrationKey
 	lease        etcdclient.LeaseID
+	cluster      uint64
+	endpoint     string
 	revision     int64
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
+	retire       sync.Once
+	retireErr    error
 }
 
-func NewRegistrar(cfg *conf.Registry, store *data.Data, a *Admission) (registry.Registrar, func(), error) {
-	if len(cfg.GetEtcd().GetEndpoints()) == 0 {
-		return nil, nil, errRegistration
+func registrationClient(cfg *conf.Registry) (*etcdclient.Client, error) {
+	if endpoints := cfg.GetEtcd().GetEndpoints(); len(endpoints) != 1 || endpoints[0] == "" {
+		return nil, errRegistration
 	}
 
-	client, err := etcdclient.New(etcdclient.Config{
-		Endpoints:   cfg.Etcd.Endpoints,
+	return etcdclient.New(etcdclient.Config{
+		Endpoints:   []string{cfg.Etcd.Endpoints[0]},
 		Username:    cfg.Etcd.Username,
 		Password:    cfg.Etcd.Password,
 		DialTimeout: 3 * time.Second,
+		// v3.7 counts the initial attempt. Zero would restore the retry default.
+		MaxUnaryRetries: 1,
+		DialOptions:     []grpc.DialOption{grpc.WithDisableRetry()},
+		Logger:          zap.NewNop(),
 	})
+}
+
+func NewRegistrar(cfg *conf.Registry, store *data.Data, a *Admission) (registry.Registrar, func(), error) {
+	client, err := registrationClient(cfg)
 	if err != nil {
 		return nil, nil, errRegistration
 	}
@@ -119,11 +133,18 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) e
 		return errRegistration
 	}
 
-	grant, err := r.client.Grant(ctx, 15)
-	if err != nil || grant == nil || grant.ID == etcdclient.NoLease {
+	endpoints := r.client.Endpoints()
+	if len(endpoints) != 1 || endpoints[0] == "" {
 		return errRegistration
 	}
 
+	grant, err := r.client.Grant(ctx, 15)
+	if err != nil || grant == nil || grant.ID == etcdclient.NoLease || grant.GetClusterId() == 0 || grant.TTL <= 0 || grant.Error != "" {
+		r.admission.fail(errRegistration)
+		return errRegistration
+	}
+
+	r.endpoint, r.cluster = endpoints[0], grant.GetClusterId()
 	node := s.Metadata[profile.NodeKey]
 	keys := [3]registrationKey{
 		{"/microservices/" + s.Name + "/" + s.ID, string(value), grant.ID},
@@ -142,13 +163,15 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) e
 		puts[i] = etcdclient.OpPut(item.key, item.value, etcdclient.WithLease(item.lease))
 	}
 
+	if !r.sameEndpoint() {
+		r.admission.fail(errRegistration)
+		return errRegistration
+	}
+
 	result, err := r.client.Txn(ctx).If(absent[:]...).Then(puts[:]...).Commit()
-	if err != nil || result == nil || !result.Succeeded || result.Header.GetRevision() <= 0 {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-
-		_, _ = r.client.Revoke(cleanup, grant.ID)
-
+	if err != nil || !r.registered(result, grant.GetRevision()) {
+		// The transaction may have committed. Never clear evidence on a failed start.
+		r.admission.fail(errRegistration)
 		return errRegistration
 	}
 
@@ -163,11 +186,34 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) e
 	return nil
 }
 
+func (r *registrar) registered(tx *etcdclient.TxnResponse, prior int64) bool {
+	if tx == nil || !tx.Succeeded || prior < 0 || tx.Header.GetClusterId() != r.cluster ||
+		tx.Header.GetRevision() <= prior || len(tx.Responses) != len(r.keys) || !r.sameEndpoint() {
+		return false
+	}
+
+	for _, op := range tx.Responses {
+		put := op.GetResponsePut()
+		cluster := put.GetHeader().GetClusterId()
+
+		if put == nil || (cluster != 0 && cluster != r.cluster) {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (r *registrar) monitor(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	for {
+		if !r.sameEndpoint() {
+			r.admission.fail(errRegistration)
+			return
+		}
+
 		start := time.Now()
 		check, cancel := context.WithTimeout(ctx, 2*time.Second)
 		ok := r.check(check)
@@ -200,14 +246,22 @@ func (r *registrar) check(ctx context.Context) bool {
 		return false
 	}
 
-	if resp == nil || !resp.Succeeded || len(resp.Responses) != len(r.keys) {
+	if resp == nil || !resp.Succeeded || resp.Header.GetClusterId() != r.cluster ||
+		resp.Header.GetRevision() < r.revision || len(resp.Responses) != len(r.keys) {
 		r.admission.fail(errRegistration)
 		return false
 	}
 
 	for i, want := range r.keys {
-		items := resp.Responses[i].GetResponseRange().GetKvs()
-		if len(items) != 1 || items[0] == nil || items[0].Version != 1 ||
+		row := resp.Responses[i].GetResponseRange()
+		items := row.GetKvs()
+
+		if id := row.GetHeader().GetClusterId(); id != 0 && id != r.cluster {
+			r.admission.fail(errRegistration)
+			return false
+		}
+
+		if row.GetMore() || len(items) != 1 || items[0] == nil || items[0].Version != 1 ||
 			string(items[0].Key) != want.key || string(items[0].Value) != want.value ||
 			items[0].Lease != int64(want.lease) || items[0].CreateRevision != r.revision || items[0].ModRevision != r.revision {
 			r.admission.fail(errRegistration)
@@ -216,7 +270,8 @@ func (r *registrar) check(ctx context.Context) bool {
 	}
 
 	ack, err := r.client.KeepAliveOnce(ctx, r.lease)
-	if errors.Is(err, rpctypes.ErrLeaseNotFound) || (err == nil && (ack == nil || ack.ID != r.lease || ack.TTL <= 0)) {
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) || (err == nil && (ack == nil || ack.ID != r.lease ||
+		ack.GetClusterId() != r.cluster || ack.TTL <= 0)) {
 		r.admission.fail(errRegistration)
 		return false
 	}
@@ -239,19 +294,24 @@ func (r *registrar) Deregister(ctx context.Context, s *registry.ServiceInstance)
 		return errRegistration
 	}
 
-	r.admission.waitForDrain(ctx)
-	r.stop()
+	r.retire.Do(func() {
+		r.admission.waitForDrain(ctx)
+		r.stop()
 
-	// Kratos uses this result even if the last monitor check failed after BeforeStop.
-	drainErr := r.admission.stopError()
-	if r.lease == etcdclient.NoLease {
-		return drainErr
-	}
+		if r.retireErr = r.admission.stopError(); r.retireErr != nil {
+			return
+		}
 
-	_, err := r.client.Revoke(ctx, r.lease)
-	if err != nil {
-		return errors.Join(drainErr, errRegistration)
-	}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
 
-	return drainErr
+		if !r.release(cleanup) {
+			r.admission.fail(errRegistration)
+		}
+
+		// Later local shutdown failures still reach Run through Admission.
+		r.retireErr = r.admission.stopError()
+	})
+
+	return r.retireErr
 }

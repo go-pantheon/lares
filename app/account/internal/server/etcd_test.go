@@ -49,6 +49,8 @@ func TestRegistrationContract(t *testing.T) {
 	require.Regexp(t, "^[A-Z2-7]{26}$", s.ID)
 	require.Equal(t, a.Status().ID, s.ID)
 	require.True(t, validRegistration(s, a.ID()))
+	require.True(t, validRegistration(accountInstance(t, a, "account-2"), a.ID()))
+
 	raw, err := json.Marshal(s)
 	require.NoError(t, err)
 	require.JSONEq(t, `{
@@ -87,6 +89,7 @@ type testRegistry struct {
 	etcdclient.Lease
 	items            map[string]*mvccpb.KeyValue
 	readErr, keepErr error
+	readCluster      uint64
 	afterRead        func()
 	revokeErr        error
 	ack              etcdclient.LeaseKeepAliveResponse
@@ -109,7 +112,8 @@ func (tx *testRead) Then(ops ...etcdclient.Op) etcdclient.Txn {
 }
 
 func (tx *testRead) Commit() (*etcdclient.TxnResponse, error) {
-	result := &etcdclient.TxnResponse{Succeeded: true}
+	result := &etcdclient.TxnResponse{Succeeded: true, Header: header(7)}
+	result.Header.ClusterId = tx.source.readCluster
 
 	for _, op := range tx.ops {
 		if !op.IsGet() || len(op.RangeBytes()) != 0 {
@@ -147,10 +151,10 @@ func (s *testRegistry) Revoke(_ context.Context, id etcdclient.LeaseID) (*etcdcl
 }
 
 func registrationFixture(a *Admission, deps func(context.Context) bool) (*registrar, *testRegistry) {
-	source := &testRegistry{items: make(map[string]*mvccpb.KeyValue), ack: etcdclient.LeaseKeepAliveResponse{ID: 17, TTL: 15}}
+	source := &testRegistry{items: make(map[string]*mvccpb.KeyValue), readCluster: 91, ack: etcdclient.LeaseKeepAliveResponse{ResponseHeader: header(7), ID: 17, TTL: 15}}
 	r := &registrar{client: &etcdclient.Client{KV: source, Lease: source}, admission: a,
 		keys:  [3]registrationKey{{"instance", "endpoint", 17}, {"slot", a.ID(), 17}, {"pending", a.ID(), 0}},
-		lease: 17, revision: 7, dependencies: deps}
+		lease: 17, revision: 7, cluster: 91, dependencies: deps}
 
 	for _, item := range r.keys {
 		source.items[item.key] = &mvccpb.KeyValue{
@@ -181,12 +185,21 @@ func TestDeregisterFinalMonitorCheck(t *testing.T) {
 
 			a := NewAdmission()
 			r, source := registrationFixture(a, func(context.Context) bool { return true })
+			client, store := registryClient(t, "")
+			client.KV = source
+			r.client, r.endpoint = client, client.Endpoints()[0]
+
 			a.refresh(time.Now(), true)
 			require.NoError(t, a.Stop(t.Context()))
 
 			if tc.missing {
 				delete(source.items, "slot")
 			}
+
+			store.mu.Lock()
+			store.items = source.items
+			store.keys = []string{"instance", "slot", "pending"}
+			store.mu.Unlock()
 
 			// Hold the completed snapshot until Deregister cancels the monitor.
 			watch, cancel := context.WithCancel(t.Context())
@@ -204,7 +217,11 @@ func TestDeregisterFinalMonitorCheck(t *testing.T) {
 			require.Equal(t, "drained", a.Status().State)
 
 			err := r.Deregister(t.Context(), &registry.ServiceInstance{ID: a.ID()})
-			require.Equal(t, r.lease, source.revoked)
+
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Equal(t, !tc.missing, store.released)
+			require.Equal(t, store.txns, store.revokes)
 			require.Equal(t, tc.state, a.Status().State)
 			require.False(t, a.enter())
 			require.ErrorIs(t, err, tc.wantErr)
@@ -212,7 +229,7 @@ func TestDeregisterFinalMonitorCheck(t *testing.T) {
 	}
 }
 
-func TestDeregisterJoinsDrainAndRevokeErrors(t *testing.T) {
+func TestDeregisterDoesNotRevokeAfterFailedDrain(t *testing.T) {
 	t.Parallel()
 
 	a := NewAdmission()
@@ -228,9 +245,8 @@ func TestDeregisterJoinsDrainAndRevokeErrors(t *testing.T) {
 	a.leave()
 
 	err := r.Deregister(t.Context(), &registry.ServiceInstance{ID: a.ID()})
-	require.Equal(t, r.lease, source.revoked)
+	require.Zero(t, source.revoked)
 	require.ErrorIs(t, err, context.Canceled)
-	require.ErrorIs(t, err, errRegistration)
 	require.NotErrorIs(t, err, source.revokeErr)
 }
 
@@ -239,7 +255,7 @@ func TestRegistrationProof(t *testing.T) {
 
 	for _, lost := range []string{
 		"missing", "lease", "endpoint", "revision", "slot", "pending lease", "pending creation",
-		"pending revision", "pending version", "pending boot", "lost lease", "wrong ack", "expired",
+		"pending revision", "pending version", "pending boot", "lost lease", "wrong ack", "expired", "ack cluster", "read cluster",
 	} {
 		a := NewAdmission()
 		db := true
@@ -304,13 +320,17 @@ func TestRegistrationProof(t *testing.T) {
 			source.ack.ID++
 		case "expired":
 			source.ack.TTL = 0
+		case "ack cluster":
+			source.ack.ClusterId++
+		case "read cluster":
+			source.readCluster++
 		}
 
 		check("failed")
 		a.refresh(time.Now(), true)
 		require.False(t, a.enter())
 		require.ErrorIs(t, r.Deregister(t.Context(), &registry.ServiceInstance{ID: a.ID()}), errRegistration)
-		require.Equal(t, etcdclient.LeaseID(17), source.revoked)
+		require.Zero(t, source.revoked)
 	}
 }
 
