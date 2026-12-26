@@ -24,7 +24,7 @@ func (s *AccountInterface) FacebookLogin(ctx context.Context, req *v1.FacebookLo
 
 	account, isRegister, err := s.ac.LoginByFacebook(ctx, token, ip.GetClientIP(ctx))
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	info, err := s.genLoginInfo(ctx, account, isRegister, "", color)

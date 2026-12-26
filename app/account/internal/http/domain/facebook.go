@@ -10,7 +10,6 @@ import (
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
 	"github.com/huandu/facebook/v2"
-	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -69,29 +68,13 @@ func (do *FacebookDomain) RequestPlatformId(ctx context.Context, token string) (
 	return facebookId, nil
 }
 
-func (do *FacebookDomain) GetOrCreateAccount(ctx context.Context, facebookId string, ip string) (acc *Account, isCreated bool, err error) {
-	acc, err = do.repo.GetByFacebook(ctx, facebookId)
-	if err == nil {
-		return acc, false, nil
-	}
-
-	if !errors.Is(err, xerrors.ErrDBRecordNotFound) {
-		return nil, false, err
-	}
-
-	param := &Account{
+func (do *FacebookDomain) GetOrCreateAccount(ctx context.Context, id, ip string) (*Account, bool, error) {
+	return getOrCreatePlatform(ctx, do.repo, do.repo.GetByFacebook, id, &Account{
 		Channel:     int32(ChannelTypeFacebook),
-		Facebook:    facebookId,
+		Facebook:    id,
 		RegisterIp:  ip,
 		LastLoginIp: ip,
-	}
-
-	acc, err = do.repo.Create(ctx, param)
-	if err != nil {
-		return nil, false, err
-	}
-
-	return acc, true, nil
+	})
 }
 
 func (do *FacebookDomain) GetAccount(ctx context.Context, facebookId string) (*Account, error) {

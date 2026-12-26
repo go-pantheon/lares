@@ -23,16 +23,16 @@ func (s *AccountInterface) UsernameRegister(ctx context.Context, req *v1.Usernam
 	color := strings.TrimSpace(req.Color)
 
 	if l := utf8.RuneCountInString(name); l < minUsernameLength || l > maxUsernameLength {
-		return nil, xerrors.APIParamInvalid("length of username=%s is not valid", name)
+		return nil, xerrors.APIParamInvalid("invalid username length")
 	}
 
 	if l := utf8.RuneCountInString(password); l < minPasswordLength || l > maxPasswordLength {
-		return nil, xerrors.APIParamInvalid("length of password=%s is not valid", password)
+		return nil, xerrors.APIParamInvalid("invalid password length")
 	}
 
 	account, err := s.ac.CreateByUsername(ctx, name, password, ip.GetClientIP(ctx))
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	info, err := s.genLoginInfo(ctx, account, false, "", color)
@@ -52,7 +52,7 @@ func (s *AccountInterface) UsernameLogin(ctx context.Context, req *v1.UsernameLo
 
 	account, err := s.ac.GetByUsernameAndPassword(ctx, name, password)
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	info, err := s.genLoginInfo(ctx, account, false, "", color)

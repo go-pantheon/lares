@@ -9,7 +9,6 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
-	"github.com/pkg/errors"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/idtoken"
@@ -95,29 +94,13 @@ func (do *GoogleDomain) RequestPlatformId(ctx context.Context, token string) (st
 	return info.Subject, nil
 }
 
-func (do *GoogleDomain) GetOrCreateAccount(ctx context.Context, googleId string, ip string) (acc *Account, isRegister bool, err error) {
-	acc, err = do.repo.GetByGoogle(ctx, googleId)
-	if err == nil {
-		return acc, false, nil
-	}
-
-	if !errors.Is(err, xerrors.ErrDBRecordNotFound) {
-		return nil, false, err
-	}
-
-	param := &Account{
+func (do *GoogleDomain) GetOrCreateAccount(ctx context.Context, id, ip string) (*Account, bool, error) {
+	return getOrCreatePlatform(ctx, do.repo, do.repo.GetByGoogle, id, &Account{
 		Channel:     int32(ChannelTypeGoogle),
-		Google:      googleId,
+		Google:      id,
 		RegisterIp:  ip,
 		LastLoginIp: ip,
-	}
-
-	acc, err = do.repo.Create(ctx, param)
-	if err != nil {
-		return nil, false, err
-	}
-
-	return acc, true, nil
+	})
 }
 
 func (do *GoogleDomain) GetAccount(ctx context.Context, googleId string) (*Account, error) {

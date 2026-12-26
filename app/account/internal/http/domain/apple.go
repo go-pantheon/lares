@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xtime"
@@ -75,29 +74,13 @@ func NewAppleDomain(logger *slog.Logger, label *conf.Label, c *conf.Platform, re
 	return do, nil
 }
 
-func (do *AppleDomain) GetOrCreateAccount(ctx context.Context, appleId string, ip string) (acc *Account, isCreated bool, err error) {
-	acc, err = do.repo.GetByApple(ctx, appleId)
-	if err == nil {
-		return acc, false, nil
-	}
-
-	if !errors.IsNotFound(err) {
-		return nil, false, err
-	}
-
-	param := &Account{
+func (do *AppleDomain) GetOrCreateAccount(ctx context.Context, id, ip string) (*Account, bool, error) {
+	return getOrCreatePlatform(ctx, do.repo, do.repo.GetByApple, id, &Account{
 		Channel:     int32(ChannelTypeApple),
-		Apple:       appleId,
+		Apple:       id,
 		RegisterIp:  ip,
 		LastLoginIp: ip,
-	}
-
-	acc, err = do.repo.Create(ctx, param)
-	if err != nil {
-		return nil, false, err
-	}
-
-	return acc, true, nil
+	})
 }
 
 func (do *AppleDomain) GetAccount(ctx context.Context, appleId string) (*Account, error) {

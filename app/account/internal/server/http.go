@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
+	kerrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-kratos/kratos/v3/middleware/logging"
 	"github.com/go-kratos/kratos/v3/middleware/metadata"
@@ -23,15 +25,28 @@ func NewHTTPServer(label *conf.Label, c *conf.Server, logger *slog.Logger,
 	v1Iface *ifacev1.AccountInterface,
 	v1Admin *adv1.AccountAdmin,
 ) *http.Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	httpLogger := slog.New(httpLogHandler{logger.Handler()})
+
 	var opts = []http.ServerOption{
 		protohttp.JSON,
+		http.ErrorEncoder(func(w http.ResponseWriter, r *http.Request, err error) {
+			// Binding happens before the account service can sanitize errors.
+			if kerrors.Reason(err) == "CODEC" {
+				err = kerrors.BadRequest("CODEC", "invalid request")
+			}
+			http.DefaultErrorEncoder(w, r, err)
+		}),
 		http.Middleware(
 			middleware.Chain(
-				recovery.Recovery(recovery.WithLogger(logger)),
+				recovery.Recovery(recovery.WithLogger(httpLogger)),
 				metadata.Server(),
 				tracing.Server(),
 				metrics.Server(),
-				logging.Server(logger),
+				logging.Server(httpLogger),
 			)),
 	}
 
@@ -56,4 +71,22 @@ func NewHTTPServer(label *conf.Label, c *conf.Server, logger *slog.Logger,
 	}
 
 	return s
+}
+
+// Both Kratos request logging and recovery attach raw request data. Forward
+// only the transport summary, never request, panic, error, or stack values.
+type httpLogHandler struct{ slog.Handler }
+
+func (h httpLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	summary := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "kind", "component", "operation", "code", "latency":
+			summary.AddAttrs(a)
+		}
+
+		return true
+	})
+
+	return h.Handler.Handle(ctx, summary)
 }

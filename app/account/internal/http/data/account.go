@@ -3,228 +3,152 @@ package data
 import (
 	"context"
 	"database/sql"
-	"fmt"
+	"errors"
 	"log/slog"
-	"sync"
+	"os"
 	"time"
 
-	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
-	"github.com/go-pantheon/fabrica-util/data/db/pg/migrate"
 	"github.com/go-pantheon/fabrica-util/xid"
 	"github.com/go-pantheon/lares/app/account/internal/data"
 	"github.com/go-pantheon/lares/app/account/internal/http/domain"
-	"github.com/go-pantheon/lares/app/account/internal/pkg/security"
 )
 
 const (
-	defaultQAColor  = "qa"
-	defaultQAPrefix = "qa"
-	minQaAccountId  = 1
-	maxQaAccountId  = 1000
-	idZoneBit       = 8
+	accountFields  = "zone, device, apple, google, facebook, username, password, register_ip, last_login_ip, default_color, channel, state"
+	accountColumns = "account_id, " + accountFields + ", created_at, updated_at"
+	selectAccount  = "SELECT " + accountColumns + " FROM public.accounts WHERE zone = $2 AND "
+	insertAccount  = "INSERT INTO public.accounts (" + accountFields + ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT "
+	returnAccount  = " DO NOTHING RETURNING " + accountColumns
 )
 
-type Account struct {
-	AccountId    int64  `gorm:"primarykey;autoIncrement"`
-	Zone         uint8  `gorm:"default:0"`
-	Apple        string `gorm:"uniqueIndex"`
-	Google       string `gorm:"uniqueIndex"`
-	Facebook     string `gorm:"uniqueIndex"`
-	Username     string `gorm:"uniqueIndex"`
-	PasswordHash string `gorm:"not null;default:'';column:password"`
-	RegisterIp   string `gorm:"default:''"`
-	LastLoginIp  string `gorm:"default:''"`
-	DefaultColor string `gorm:"default:''"`
-	Channel      int32  `gorm:"default:0"`
-	State        int32  `gorm:"default:0"`
-	Device       string `gorm:"default:''"`
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-}
-
-func po2bo(in *Account) (out *domain.Account) {
-	uid, err := xid.BuildUID(in.AccountId, uint8(profile.Zone()))
-	if err != nil {
-		return nil
-	}
-
-	out = &domain.Account{
-		Id:           uid,
-		Zone:         in.Zone,
-		Apple:        in.Apple,
-		Google:       in.Google,
-		Facebook:     in.Facebook,
-		Username:     in.Username,
-		PasswordHash: in.PasswordHash,
-		RegisterIp:   in.RegisterIp,
-		LastLoginIp:  in.LastLoginIp,
-		DefaultColor: in.DefaultColor,
-		Channel:      in.Channel,
-		Device:       in.Device,
-		State:        in.State,
-		CreatedAt:    in.CreatedAt,
-		UpdatedAt:    in.UpdatedAt,
-	}
-
-	return out
-}
-
-var _ domain.AccountRepo = (*accountData)(nil)
-
 type accountData struct {
-	once *sync.Once
-
-	data *data.Data
-	log  *slog.Logger
+	db   *pg.DB
+	zone uint8
 }
 
-func NewAccountData(data *data.Data, logger *slog.Logger) (domain.AccountRepo, error) {
-	d := &accountData{
-		once: &sync.Once{},
-		data: data,
-		log:  logger.With("module", "account/http/data/account"),
-	}
-
-	if err := migrate.Migrate(context.Background(), data.Pdb, "accounts", &Account{}, nil); err != nil {
+func NewAccountData(store *data.Data, _ *slog.Logger) (domain.AccountRepo, error) {
+	zone, err := accountZone(profile.Zone())
+	if err != nil {
 		return nil, err
 	}
 
-	if err := d.createQaAccounts(context.Background(), 100); err != nil {
+	d := &accountData{db: store.Pdb, zone: zone}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := d.ensureAccounts(ctx, os.Getenv("LARES_INIT_ACCOUNTS")); err != nil {
 		return nil, err
 	}
 
 	return d, nil
 }
 
-func (d *accountData) createQaAccounts(ctx context.Context, num int) error {
-	var count int64
-	if err := d.data.Pdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts").Scan(&count); err != nil {
-		return xerrors.APIDBFailed("count failed").WithCause(err)
+func (d *accountData) scanAccount(row interface{ Scan(...any) error }, noRows error) (*domain.Account, error) {
+	var (
+		id int64
+		a  domain.Account
+	)
+
+	err := row.Scan(&id, &a.Zone, &a.Device, &a.Apple, &a.Google, &a.Facebook, &a.Username,
+		&a.PasswordHash, &a.RegisterIp, &a.LastLoginIp, &a.DefaultColor, &a.Channel, &a.State,
+		&a.CreatedAt, &a.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, noRows
 	}
 
-	if count > 0 {
-		return nil
+	if err != nil {
+		return nil, xerrors.APIDBFailed("account query failed")
 	}
 
-	d.once.Do(func() {
-		d.log.InfoContext(ctx, "create qa accounts", "first_id", 1, "last_id", num)
+	if a.Zone != d.zone || id <= 0 || id > xid.MaxGameID {
+		return nil, xerrors.APIDBFailed("invalid account key")
+	}
 
-		for i := minQaAccountId; i <= maxQaAccountId; i++ {
-			username := fmt.Sprintf("%s%d", defaultQAPrefix, i)
+	a.Id, err = xid.BuildUID(id, a.Zone)
+	if err != nil {
+		return nil, xerrors.APIDBFailed("invalid account uid")
+	}
 
-			password, err := security.HashPassword(username)
-			if err != nil {
-				d.log.ErrorContext(ctx, "hash password failed", "error", err)
-				return
-			}
-
-			if _, err := d.Create(ctx, &domain.Account{
-				Id:           int64(i),
-				Username:     username,
-				PasswordHash: password,
-				DefaultColor: defaultQAColor,
-			}); err != nil {
-				d.log.ErrorContext(ctx, "create qa account failed", "error", err)
-				return
-			}
-		}
-	})
-
-	return nil
+	return &a, nil
 }
 
-func (d *accountData) Create(ctx context.Context, acc *domain.Account) (*domain.Account, error) {
-	po := d.buildCreatePo(acc)
-
-	fb := pg.NewInsertSQLFieldBuilder()
-
-	fb.Append("zone", po.Zone)
-	fb.Append("device", po.Device)
-	fb.Append("apple", po.Apple)
-	fb.Append("google", po.Google)
-	fb.Append("facebook", po.Facebook)
-	fb.Append("username", po.Username)
-	fb.Append("password", po.PasswordHash)
-	fb.Append("register_ip", po.RegisterIp)
-	fb.Append("last_login_ip", po.LastLoginIp)
-	fb.Append("default_color", po.DefaultColor)
-	fb.Append("channel", po.Channel)
-
-	colSql, argSql, values := fb.Build()
-
-	sqlStr := fmt.Sprintf("INSERT INTO accounts (%s) VALUES (%s)", colSql, argSql)
-
-	result, err := d.data.Pdb.ExecContext(ctx, sqlStr, values...)
-	if err != nil {
-		return nil, xerrors.APIDBFailed("%s", acc.LogInfo()).WithCause(err)
+func (d *accountData) accountID(uid int64) (int64, error) {
+	id, zone := xid.SplitUID(uid)
+	if id <= 0 || id > xid.MaxGameID || zone != d.zone {
+		return 0, xerrors.ErrAPIParamInvalid
 	}
 
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return nil, xerrors.APIDBFailed("%s", acc.LogInfo()).WithCause(err)
+	canonical, err := xid.BuildUID(id, zone)
+	if err != nil || canonical != uid {
+		return 0, xerrors.ErrAPIParamInvalid
 	}
 
-	if rows == 0 {
-		return nil, xerrors.APIDBFailed("%s", acc.LogInfo())
-	}
-
-	return po2bo(&po), nil
+	return id, nil
 }
 
-func (d *accountData) GetById(ctx context.Context, id int64) (*domain.Account, error) {
-	gameID, zone := xid.SplitUID(id)
-	po := Account{AccountId: gameID, Zone: zone}
+func (d *accountData) GetById(ctx context.Context, uid int64) (*domain.Account, error) {
+	id, err := d.accountID(uid)
+	if err != nil {
+		return nil, err
+	}
 
-	fb := pg.NewSelectSQLFieldBuilder()
-	fb.Append("account_id", &po.AccountId)
-	fb.Append("zone", &po.Zone)
-	fb.Append("device", &po.Device)
-	fb.Append("apple", &po.Apple)
-	fb.Append("google", &po.Google)
-	fb.Append("facebook", &po.Facebook)
-	fb.Append("username", &po.Username)
-	fb.Append("password", &po.PasswordHash)
-	fb.Append("register_ip", &po.RegisterIp)
-	fb.Append("last_login_ip", &po.LastLoginIp)
-	fb.Append("default_color", &po.DefaultColor)
-	fb.Append("channel", &po.Channel)
-	fb.Append("state", &po.State)
-	fb.Append("created_at", &po.CreatedAt)
-	fb.Append("updated_at", &po.UpdatedAt)
+	row := d.db.QueryRowContext(ctx, selectAccount+"account_id = $1", id, d.zone)
 
-	fieldSql, values := fb.Build()
+	return d.scanAccount(row, xerrors.ErrDBRecordNotFound)
+}
 
-	sqlStr := fmt.Sprintf("SELECT %s FROM accounts WHERE account_id = $1", fieldSql)
+func (d *accountData) lookup(ctx context.Context, query, key string) (*domain.Account, error) {
+	if key == "" {
+		return nil, xerrors.ErrAPIParamInvalid
+	}
 
-	row := d.data.Pdb.QueryRowContext(ctx, sqlStr, id)
-	if err := row.Scan(values...); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, xerrors.APINotFound("id=%d", id)
+	return d.scanAccount(d.db.QueryRowContext(ctx, query, key, d.zone), xerrors.ErrDBRecordNotFound)
+}
+
+// Target only the supplied identity. Other constraints must still fail the insert.
+func (d *accountData) accountInsert(a *domain.Account) (string, error) {
+	if a == nil || a.Id != 0 || (a.Zone != 0 && a.Zone != d.zone) {
+		return "", xerrors.ErrAPIParamInvalid
+	}
+
+	var query string
+
+	for _, identity := range [...]struct{ value, sql string }{
+		{a.Username, insertAccount + "(username) WHERE username <> ''" + returnAccount},
+		{a.Apple, insertAccount + "(apple) WHERE apple <> ''" + returnAccount},
+		{a.Google, insertAccount + "(google) WHERE google <> ''" + returnAccount},
+		{a.Facebook, insertAccount + "(facebook) WHERE facebook <> ''" + returnAccount},
+	} {
+		if identity.value == "" {
+			continue
 		}
 
-		return nil, xerrors.APIDBFailed("id=%d", id).WithCause(err)
+		if query != "" {
+			return "", xerrors.ErrAPIParamInvalid
+		}
+
+		query = identity.sql
 	}
 
-	return po2bo(&po), nil
+	if query == "" {
+		return "", xerrors.ErrAPIParamInvalid
+	}
+
+	return query, nil
 }
 
-func (d *accountData) buildCreatePo(acc *domain.Account) (po Account) {
-	po = Account{
-		Zone:         uint8(profile.Zone()),
-		Device:       acc.Device,
-		Apple:        acc.Apple,
-		Google:       acc.Google,
-		Facebook:     acc.Facebook,
-		Username:     acc.Username,
-		PasswordHash: acc.PasswordHash,
-		RegisterIp:   acc.RegisterIp,
-		LastLoginIp:  acc.LastLoginIp,
-		DefaultColor: acc.DefaultColor,
-		Channel:      acc.Channel,
+func (d *accountData) Create(ctx context.Context, a *domain.Account) (*domain.Account, error) {
+	query, err := d.accountInsert(a)
+	if err != nil {
+		return nil, err
 	}
 
-	return po
+	row := d.db.QueryRowContext(ctx, query, d.zone, a.Device, a.Apple, a.Google, a.Facebook, a.Username,
+		a.PasswordHash, a.RegisterIp, a.LastLoginIp, a.DefaultColor, a.Channel, a.State)
+
+	return d.scanAccount(row, domain.ErrIdentityConflict)
 }

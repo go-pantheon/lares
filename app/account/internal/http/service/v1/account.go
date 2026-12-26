@@ -2,13 +2,16 @@ package v1
 
 import (
 	"context"
+	"errors"
 	"log/slog"
-	"strings"
 	"time"
 
+	kerrors "github.com/go-kratos/kratos/v3/errors"
+	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xid"
 	"github.com/go-pantheon/lares/app/account/internal/http/biz"
+	"github.com/go-pantheon/lares/app/account/internal/http/domain"
 	v1 "github.com/go-pantheon/lares/gen/api/server/account/interface/account/v1"
 )
 
@@ -39,37 +42,62 @@ func (s *AccountInterface) DevPing(ctx context.Context, req *v1.DevPingRequest) 
 	}, nil
 }
 
-func (s *AccountInterface) Refresh(ctx context.Context, req *v1.RefreshRequest) (*v1.RefreshResponse, error) {
-	accountId, err := xid.DecodeID(req.AccountId)
-	if err != nil {
-		return nil, xerrors.APIParamInvalid("id=%s", req.AccountId).WithCause(err)
+func validUID(uid int64) bool {
+	id, zone := xid.SplitUID(uid)
+	rebuilt, err := xid.BuildUID(id, zone)
+
+	return id > 0 && uint32(zone) == profile.Zone() && err == nil && rebuilt == uid
+}
+
+func (s *AccountInterface) sessionAccount(ctx context.Context, encodedID, session string) (*domain.Account, error) {
+	uid, err := xid.DecodeID(encodedID)
+	if err != nil || !validUID(uid) {
+		return nil, xerrors.APIParamInvalid("invalid account id")
 	}
 
-	if len(req.Session) == 0 {
+	canonical, err := xid.EncodeID(uid)
+	if err != nil || canonical != encodedID {
+		return nil, xerrors.APIParamInvalid("invalid account id")
+	}
+
+	if session == "" {
 		return nil, xerrors.APIParamInvalid("session is empty")
 	}
 
-	ss, err := unmarshalSession(req.Session)
+	ss, err := unmarshalSession(session)
 	if err != nil {
-		return nil, xerrors.APIParamInvalid("session=%s", req.Session).WithCause(err)
+		return nil, xerrors.APIParamInvalid("invalid session")
 	}
 
 	if time.Now().Unix() > ss.Timeout {
 		return nil, xerrors.APISessionTimeout("session timeout")
 	}
 
-	if ss.AccountId != accountId {
-		return nil, xerrors.APISessionIllegal("ssAccountId=%d, accountId=%d", ss.AccountId, accountId)
+	if ss.AccountId != uid {
+		return nil, xerrors.APISessionIllegal("session account mismatch")
 	}
 
-	account, err := s.ac.GetById(ctx, accountId)
+	account, err := s.ac.GetById(ctx, uid)
+	if err != nil {
+		return nil, accountError(err)
+	}
+
+	if account == nil || account.Id != uid || uint32(account.Zone) != profile.Zone() {
+		return nil, xerrors.APISessionIllegal("session account mismatch")
+	}
+
+	return account, nil
+}
+
+func (s *AccountInterface) Refresh(ctx context.Context, req *v1.RefreshRequest) (*v1.RefreshResponse, error) {
+	account, err := s.sessionAccount(ctx, req.GetAccountId(), req.GetSession())
 	if err != nil {
 		return nil, err
 	}
 
 	session, sessionTimeout, err := genSession(account)
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	return &v1.RefreshResponse{
@@ -79,43 +107,19 @@ func (s *AccountInterface) Refresh(ctx context.Context, req *v1.RefreshRequest) 
 }
 
 func (s *AccountInterface) Token(ctx context.Context, req *v1.TokenRequest) (*v1.TokenResponse, error) {
-	accountId, err := xid.DecodeID(req.AccountId)
-	if err != nil {
-		return nil, xerrors.APIParamInvalid("id=%s", req.AccountId).WithCause(err)
-	}
-
-	if len(req.Session) == 0 {
-		return nil, xerrors.APIParamInvalid("session is empty")
-	}
-
-	ss, err := unmarshalSession(req.Session)
-	if err != nil {
-		return nil, xerrors.APIParamInvalid("session=%s", req.Session).WithCause(err)
-	}
-
-	if time.Now().Unix() > ss.Timeout {
-		return nil, xerrors.APISessionTimeout("session timeout")
-	}
-
-	if ss.AccountId != accountId {
-		return nil, xerrors.APISessionIllegal("session=%s, accountId=%s", req.Session, req.AccountId)
-	}
-
-	color := strings.TrimSpace(req.Color)
-
-	account, err := s.ac.GetById(ctx, accountId)
+	account, err := s.sessionAccount(ctx, req.GetAccountId(), req.GetSession())
 	if err != nil {
 		return nil, err
 	}
 
-	token, tokenTimeout, err := genToken(account, color)
+	token, tokenTimeout, err := genToken(account, req.Color)
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	session, sessionTimeout, err := genSession(account)
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	return &v1.TokenResponse{
@@ -124,4 +128,24 @@ func (s *AccountInterface) Token(ctx context.Context, req *v1.TokenRequest) (*v1
 		TokenTimeout:   tokenTimeout,
 		SessionTimeout: sessionTimeout,
 	}, nil
+}
+
+// Keep public error categories without forwarding provider metadata, input
+// values, or underlying causes to the HTTP encoder and tracing middleware.
+func accountError(err error) error {
+	for _, public := range []*kerrors.Error{
+		xerrors.ErrAPIAuthFailed, xerrors.ErrAPIPlatformAuthFailed, xerrors.ErrAPIStatusIllegal,
+		xerrors.ErrAPIParamInvalid, xerrors.ErrAPINotFound, xerrors.ErrAPIAlreadyExists,
+		xerrors.ErrAPIDBFailed, xerrors.ErrAPICodecFailed,
+	} {
+		if errors.Is(err, public) {
+			return kerrors.New(int(public.Code), public.Reason, "account request failed")
+		}
+	}
+
+	if errors.Is(err, xerrors.ErrDBRecordNotFound) {
+		return xerrors.APINotFound("account not found")
+	}
+
+	return kerrors.InternalServer(kerrors.UnknownReason, "account request failed")
 }

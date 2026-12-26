@@ -2,10 +2,11 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"log/slog"
-	"strconv"
-	"strings"
 	"time"
+
+	"github.com/go-pantheon/fabrica-kit/xerrors"
 )
 
 type ChannelType int32
@@ -36,6 +37,8 @@ type Account struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 }
+
+var ErrIdentityConflict = errors.New("account identity already exists")
 
 type AccountRepo interface {
 	Create(ctx context.Context, account *Account) (*Account, error)
@@ -69,18 +72,28 @@ func (do *AccountDomain) Create(ctx context.Context, acc *Account) (*Account, er
 	return do.repo.Create(ctx, acc)
 }
 
-func (acc *Account) LogInfo() string {
-	b := strings.Builder{}
+func getOrCreatePlatform(ctx context.Context, repo AccountRepo,
+	lookup func(context.Context, string) (*Account, error), id string, candidate *Account,
+) (*Account, bool, error) {
+	if id == "" {
+		return nil, false, xerrors.ErrAPIPlatformAuthFailed
+	}
 
-	b.WriteString("ID=")
-	b.WriteString(strconv.FormatInt(acc.Id, 10))
-	b.WriteString(" Apple=")
-	b.WriteString(acc.Apple)
-	b.WriteString(" Google=")
-	b.WriteString(acc.Google)
-	b.WriteString(" Facebook=")
-	b.WriteString(acc.Facebook)
-	b.WriteString(" Username=")
+	acc, err := lookup(ctx, id)
+	if !errors.Is(err, xerrors.ErrDBRecordNotFound) {
+		return acc, false, err
+	}
 
-	return b.String()
+	acc, err = repo.Create(ctx, candidate)
+	if !errors.Is(err, ErrIdentityConflict) {
+		return acc, err == nil, err
+	}
+
+	// Only an exact identity conflict confirms that a competing insert won.
+	acc, err = lookup(ctx, id)
+	if errors.Is(err, xerrors.ErrDBRecordNotFound) || (err == nil && acc == nil) {
+		return nil, false, xerrors.APIDBFailed("account conflict unresolved")
+	}
+
+	return acc, false, err
 }

@@ -24,7 +24,7 @@ func (s *AccountInterface) GoogleLogin(ctx context.Context, req *v1.GoogleLoginR
 
 	account, isRegister, err := s.ac.LoginByGoogle(ctx, token, ip.GetClientIP(ctx))
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	info, err := s.genLoginInfo(ctx, account, isRegister, "", color)

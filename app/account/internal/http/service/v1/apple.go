@@ -47,7 +47,7 @@ func (s *AccountInterface) AppleLogin(ctx context.Context, req *v1.AppleLoginReq
 func (s *AccountInterface) tokenLogin(ctx context.Context, token, appleId, color string) (*v1.LoginInfo, error) {
 	account, isRegister, state, err := s.ac.LoginByAppleToken(ctx, token, appleId, ip.GetClientIP(ctx))
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	info, err := s.genLoginInfo(ctx, account, isRegister, state, color)
@@ -61,7 +61,7 @@ func (s *AccountInterface) tokenLogin(ctx context.Context, token, appleId, color
 func (s *AccountInterface) appleIdLogin(ctx context.Context, appleId string, color string) (*v1.LoginInfo, error) {
 	account, state, err := s.ac.LoginByAppleId(ctx, appleId)
 	if err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	return s.genLoginInfo(ctx, account, false, state, color)
@@ -77,7 +77,7 @@ func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.Apple
 	}
 
 	if len(req.Error) > 0 {
-		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_APPLE, errors.New(req.Error)), nil
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_APPLE), nil
 	}
 
 	var (
@@ -86,7 +86,7 @@ func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.Apple
 	)
 
 	if len(code) == 0 {
-		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_PARAM, errors.New("code is empty")), nil
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_PARAM), nil
 	}
 
 	account, isRegister, err := s.ac.LoginByAppleCode(ctx, code, ip.GetClientIP(ctx))
@@ -96,17 +96,17 @@ func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.Apple
 			errCode = v1.AppleLoginCallbackResponse_CODE_ERR_TOKEN
 		}
 
-		return s.appleCallbackFail(ctx, writer, request, errCode, err), nil
+		return s.appleCallbackFail(ctx, writer, request, errCode), nil
 	}
 
 	info, err := s.genLoginInfo(ctx, account, isRegister, state, "")
 	if err != nil {
-		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED, err), nil
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED), nil
 	}
 
 	k, err := encryptLoginInfo(info)
 	if err != nil {
-		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED, err), nil
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED), nil
 	}
 
 	gohttp.Redirect(writer, request, _callback+"?k="+k, gohttp.StatusSeeOther)
@@ -114,9 +114,9 @@ func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.Apple
 	return &v1.AppleLoginCallbackResponse{}, nil
 }
 
-func (s *AccountInterface) appleCallbackFail(ctx context.Context, writer gohttp.ResponseWriter, request *gohttp.Request, errCode v1.AppleLoginCallbackResponse_Code, err error) *v1.AppleLoginCallbackResponse {
+func (s *AccountInterface) appleCallbackFail(ctx context.Context, writer gohttp.ResponseWriter, request *gohttp.Request, errCode v1.AppleLoginCallbackResponse_Code) *v1.AppleLoginCallbackResponse {
 	code := errCode.String()
-	s.log.ErrorContext(ctx, "apple failed callback", "code", code, "error", err)
+	s.log.ErrorContext(ctx, "apple failed callback", "code", code)
 	gohttp.Redirect(writer, request, _callback+"?e="+code, gohttp.StatusSeeOther)
 
 	return &v1.AppleLoginCallbackResponse{Code: errCode}

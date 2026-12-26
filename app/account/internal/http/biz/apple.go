@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"errors"
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/lares/app/account/internal/http/domain"
@@ -14,23 +15,18 @@ func (uc *AccountUseCase) LoginByAppleToken(ctx context.Context, token, secret s
 	)
 
 	if appleId, err = uc.appledo.RequestPlatformIdByAppToken(ctx, token); err != nil {
-		return nil, false, "", xerrors.ErrAPIPlatformAuthFailed.WithCause(err)
+		return nil, false, "", xerrors.ErrAPIPlatformAuthFailed
 	}
 
 	if len(secret) > 0 {
 		var idInfo *v1.AppleId
 
 		if idInfo, err = uc.appledo.CheckAppleId(ctx, secret); err != nil {
-			return nil, false, "", xerrors.ErrAPIPlatformAuthFailed.WithCause(err)
+			return nil, false, "", xerrors.ErrAPIPlatformAuthFailed
 		}
 
 		if idInfo.AppleId != appleId {
-			err = xerrors.ErrAPIPlatformAuthFailed.WithMetadata(map[string]string{
-				"secretAppleId": idInfo.AppleId,
-				"tokenAppleId":  appleId,
-			})
-
-			return nil, false, "", err
+			return nil, false, "", xerrors.ErrAPIPlatformAuthFailed
 		}
 
 		state = idInfo.State
@@ -52,7 +48,7 @@ func (uc *AccountUseCase) LoginByAppleCode(ctx context.Context, code string, ip 
 
 	appleId, err := uc.appledo.RequestPlatformIdByWebToken(ctx, token)
 	if err != nil {
-		return nil, false, xerrors.ErrAPIPlatformAuthFailed.WithCause(err)
+		return nil, false, xerrors.ErrAPIPlatformAuthFailed
 	}
 
 	return uc.appledo.GetOrCreateAccount(ctx, appleId, ip)
@@ -61,12 +57,16 @@ func (uc *AccountUseCase) LoginByAppleCode(ctx context.Context, code string, ip 
 func (uc *AccountUseCase) LoginByAppleId(ctx context.Context, secret string) (*domain.Account, string, error) {
 	idInfo, err := uc.appledo.CheckAppleId(ctx, secret)
 	if err != nil {
-		return nil, "", xerrors.ErrAPIPlatformAuthFailed.WithCause(err)
+		return nil, "", xerrors.ErrAPIPlatformAuthFailed
 	}
 
 	acc, err := uc.appledo.GetAccount(ctx, idInfo.AppleId)
+	if errors.Is(err, xerrors.ErrDBRecordNotFound) {
+		return nil, "", xerrors.ErrAPIPlatformAuthFailed
+	}
+
 	if err != nil {
-		return nil, "", xerrors.ErrAPIPlatformAuthFailed.WithCause(err)
+		return nil, "", err
 	}
 
 	return acc, idInfo.State, nil

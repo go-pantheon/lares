@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xid"
 	"github.com/go-pantheon/fabrica-util/xrand"
 	"github.com/go-pantheon/lares/app/account/internal/http/domain"
@@ -17,21 +18,25 @@ import (
 )
 
 func (s *AccountInterface) genLoginInfo(_ context.Context, account *domain.Account, isRegister bool, state, color string) (info *v1.LoginInfo, err error) {
+	if account == nil || !validUID(account.Id) || uint32(account.Zone) != profile.Zone() {
+		return nil, xerrors.APIDBFailed("invalid account identity")
+	}
+
 	info = &v1.LoginInfo{
 		Register: isRegister,
 		State:    state,
 	}
 
 	if info.AccountId, err = xid.EncodeID(account.Id); err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	if info.Session, info.SessionTimeout, err = genSession(account); err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	if info.Token, info.TokenTimeout, err = genToken(account, color); err != nil {
-		return nil, err
+		return nil, accountError(err)
 	}
 
 	return
