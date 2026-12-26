@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -67,7 +68,23 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 }
 
 func main() {
-	exitOnError(run(os.Args[1:], os.Stdout))
+	args := os.Args[1:]
+	if len(args) > 0 && strings.HasPrefix(args[0], "-drain") {
+		exitOnError(controlCommand(args, os.Stdout, server.Control))
+		return
+	}
+	raw, present := os.LookupEnv("PANTHEON_SCHEMA_MODE")
+	diagnostic := raw == "init" || (os.Getenv("PANTHEON_NODE") == "account-init" && present && raw != "verify")
+	if diagnostic {
+		// Kratos logs raw config on decode failure. Keep watchers silent until process exit.
+		slog.SetDefault(slog.New(slog.DiscardHandler))
+	}
+	stage, err := run(args, raw, present)
+	if diagnostic && err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "account init failed stage="+stage)
+		os.Exit(1)
+	}
+	exitOnError(err)
 }
 
 func exitOnError(err error) {
@@ -109,27 +126,23 @@ func schemaMode(value string, present bool) (string, error) {
 	return value, nil
 }
 
-func run(args []string, out io.Writer) error {
-	if len(args) > 0 && strings.HasPrefix(args[0], "-drain") {
-		return controlCommand(args, out, server.Control)
-	}
-
+func run(args []string, rawMode string, present bool) (string, error) {
 	flags := flag.NewFlagSet("account", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("conf", "app/account/configs", "config path")
 
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return errors.New("invalid account arguments")
+		return "arguments", errors.New("invalid account arguments")
 	}
 
-	mode, err := schemaMode(os.LookupEnv("PANTHEON_SCHEMA_MODE"))
+	mode, err := schemaMode(rawMode, present)
 	if err != nil {
-		return err
+		return "mode", err
 	}
 
 	flagConf, err := filepath.Abs(*dir)
 	if err != nil {
-		return err
+		return "config_path", err
 	}
 
 	c := config.New(
@@ -141,26 +154,27 @@ func run(args []string, out io.Writer) error {
 	defer func() { _ = c.Close() }()
 
 	if err := c.Load(); err != nil {
-		return err
+		return "config_load", err
 	}
 
 	var bc conf.Bootstrap
 	if err := c.Scan(&bc); err != nil {
-		return err
+		return "config_scan", err
 	}
 
 	if bc.Label == nil || bc.Data == nil {
-		return errors.New("missing account configuration")
+		return "config_required", errors.New("missing account configuration")
 	}
 
 	if mode == "init" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
-		return accountdata.InitAccounts(ctx, bc.Data, bc.Label.Zone)
+		err := accountdata.InitAccounts(ctx, bc.Data, bc.Label.Zone)
+		return accountdata.InitFailureStage(err), err
 	}
 
-	return serve(c, &bc)
+	return "", serve(c, &bc)
 }
 
 func serve(c config.Config, bc *conf.Bootstrap) error {
