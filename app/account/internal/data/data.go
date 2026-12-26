@@ -24,10 +24,17 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 		return nil, nil, errors.New("postgresql database is required")
 	}
 
-	var rdb goredis.UniversalClient
+	if c.Redis == nil {
+		return nil, nil, errors.New("redis configuration is required")
+	}
+
+	var (
+		rdb        goredis.UniversalClient
+		closeRedis func()
+	)
 
 	if c.Redis.Cluster {
-		rdb, cleanup, err = redis.NewCluster(&goredis.ClusterOptions{
+		rdb, closeRedis, err = redis.NewCluster(&goredis.ClusterOptions{
 			Addrs:        []string{c.Redis.Addr},
 			Password:     c.Redis.Password,
 			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
@@ -35,7 +42,7 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 			ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
 		})
 	} else {
-		rdb, cleanup, err = redis.NewStandalone(&goredis.Options{
+		rdb, closeRedis, err = redis.NewStandalone(&goredis.Options{
 			Addr:         c.Redis.Addr,
 			Password:     c.Redis.Password,
 			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
@@ -45,6 +52,10 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 	}
 
 	if err != nil {
+		if closeRedis != nil {
+			closeRedis()
+		}
+
 		return nil, nil, err
 	}
 
@@ -53,6 +64,8 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 		DBName: database,
 	}))
 	if err != nil {
+		closeRedis()
+
 		return nil, nil, err
 	}
 
@@ -63,13 +76,8 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 	}
 
 	combinedCleanup := func() {
-		if cleanup != nil {
-			cleanup()
-		}
-
-		if cleanupPg != nil {
-			cleanupPg()
-		}
+		closeRedis()
+		cleanupPg()
 	}
 
 	return d, combinedCleanup, nil
