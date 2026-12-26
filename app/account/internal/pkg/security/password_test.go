@@ -1,11 +1,17 @@
 package security
 
 import (
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/argon2"
 )
 
 func TestHashPassword(t *testing.T) {
@@ -196,9 +202,9 @@ func TestDecodeArgon2idHash(t *testing.T) {
 				return
 			}
 
-			assert.Equal(t, uint32(64*1024), params.Memory)
-			assert.Equal(t, uint32(3), params.Time)
-			assert.Equal(t, uint8(4), params.Threads)
+			assert.Equal(t, uint32(19*1024), params.Memory)
+			assert.Equal(t, uint32(2), params.Time)
+			assert.Equal(t, uint8(1), params.Threads)
 			assert.Equal(t, uint32(32), params.KeyLength)
 			assert.Equal(t, 16, params.SaltLength)
 			assert.NotEmpty(t, salt)
@@ -327,11 +333,122 @@ func TestDefaultArgon2Params(t *testing.T) {
 	require.NotNil(t, params)
 
 	// Verify if the parameter values are as expected
-	assert.Equal(t, uint32(64*1024), params.Memory)
-	assert.Equal(t, uint32(3), params.Time)
-	assert.Equal(t, uint8(4), params.Threads)
+	assert.Equal(t, uint32(19*1024), params.Memory)
+	assert.Equal(t, uint32(2), params.Time)
+	assert.Equal(t, uint8(1), params.Threads)
 	assert.Equal(t, uint32(32), params.KeyLength)
 	assert.Equal(t, 16, params.SaltLength)
+}
+
+func TestVerifyLegacyArgon2idHash(t *testing.T) {
+	t.Parallel()
+
+	password := "legacy_password"
+	salt := make([]byte, 16)
+	_, err := rand.Read(salt)
+	require.NoError(t, err)
+
+	rawHash := argon2.IDKey([]byte(password), salt, 3, 64*1024, 4, 32)
+	legacyHash := fmt.Sprintf("$argon2id$v=%d$m=65536,t=3,p=4$%s$%s",
+		argon2.Version,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(rawHash),
+	)
+
+	ok, err := VerifyPassword(password, legacyHash)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	ok, err = VerifyPassword("wrong_password", legacyHash)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.False(t, needsRehash(legacyHash))
+}
+
+//nolint:paralleltest // Acquires all slots in package-level hashLimiter.
+func TestHashPasswordBoundedConcurrency(t *testing.T) {
+	for range maxHashConcurrency {
+		hashLimiter <- struct{}{}
+	}
+
+	released := false
+	defer func() {
+		if !released {
+			for range maxHashConcurrency {
+				<-hashLimiter
+			}
+		}
+	}()
+
+	done := make(chan string, 1)
+	errCh := make(chan error, 1)
+
+	go func() {
+		h, err := HashPassword("bounded_password")
+		errCh <- err
+		done <- h
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("HashPassword bypassed maxHashConcurrency limiter")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	<-hashLimiter
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+
+		hash := <-done
+
+		ok, vErr := VerifyPassword("bounded_password", hash)
+		require.NoError(t, vErr)
+		assert.True(t, ok)
+	case <-time.After(5 * time.Second):
+		t.Fatal("HashPassword stayed blocked after releasing limiter slot")
+	}
+
+	for range maxHashConcurrency - 1 {
+		<-hashLimiter
+	}
+
+	released = true
+
+	var wg sync.WaitGroup
+
+	errs := make(chan error, 12)
+
+	for range 12 {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			h, err := HashPassword("concurrent_password")
+			if err != nil {
+				errs <- err
+				return
+			}
+
+			ok, err := VerifyPassword("concurrent_password", h)
+			if err != nil {
+				errs <- err
+				return
+			}
+
+			if !ok {
+				errs <- fmt.Errorf("verification failed")
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
 }
 
 // Benchmark tests

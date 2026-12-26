@@ -21,15 +21,26 @@ type Argon2Params struct {
 	SaltLength int    // salt length
 }
 
-// DefaultArgon2Params returns the recommended Argon2id parameter settings
+// DefaultArgon2Params returns the recommended Argon2id parameter settings (OWASP baseline)
 func DefaultArgon2Params() *Argon2Params {
 	return &Argon2Params{
-		Memory:     64 * 1024, // 64MB
-		Time:       3,         // 3 iterations
-		Threads:    4,         // 4 threads
+		Memory:     19 * 1024, // 19MB
+		Time:       2,         // 2 iterations
+		Threads:    1,         // 1 thread
 		KeyLength:  32,        // 32 bytes key
 		SaltLength: 16,        // 16 bytes salt
 	}
+}
+
+const maxHashConcurrency = 4
+
+var hashLimiter = make(chan struct{}, maxHashConcurrency)
+
+func argon2IDKey(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
+	hashLimiter <- struct{}{}
+	defer func() { <-hashLimiter }()
+
+	return argon2.IDKey(password, salt, time, memory, threads, keyLen)
 }
 
 // HashPassword uses the Argon2id algorithm to hash the password
@@ -45,7 +56,7 @@ func HashPassword(password string) (string, error) {
 	}
 
 	// Calculate hash using Argon2id
-	hash := argon2.IDKey(
+	hash := argon2IDKey(
 		[]byte(password),
 		salt,
 		params.Time,
@@ -55,7 +66,7 @@ func HashPassword(password string) (string, error) {
 	)
 
 	// Encode parameters and hash result into a storable format
-	// Format: $argon2id$v=19$m=65536,t=3,p=4$[salt]$[hash]
+	// Format: $argon2id$v=19$m=19456,t=2,p=1$[salt]$[hash]
 	encodedHash := fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version,
 		params.Memory,
@@ -83,7 +94,7 @@ func VerifyPassword(password, storedHash string) (bool, error) {
 	}
 
 	// Calculate hash using same parameters
-	calcHash := argon2.IDKey(
+	calcHash := argon2IDKey(
 		[]byte(password),
 		salt,
 		params.Time,
