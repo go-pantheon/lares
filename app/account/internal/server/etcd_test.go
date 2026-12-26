@@ -2,35 +2,137 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/go-kratos/kratos/v3"
 	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-pantheon/lares/app/account/internal/conf"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	etcdclient "go.etcd.io/etcd/client/v3"
 )
+
+type captureRegistrar struct {
+	registry.Registrar
+	instance *registry.ServiceInstance
+}
+
+func (c *captureRegistrar) Register(_ context.Context, s *registry.ServiceInstance) error {
+	c.instance = s
+	return errRegistration
+}
+
+func accountInstance(t *testing.T, a *Admission, node string) *registry.ServiceInstance {
+	t.Helper()
+
+	label := &conf.Label{Service: "lares.account.interface", Profile: "DEV", Color: "local", Version: "v0.0.1", Node: node}
+	opts := a.Registration(label, &url.URL{Scheme: "http", Host: "127.0.0.1:8100"}, &url.URL{Scheme: "grpc", Host: "127.0.0.1:9100"})
+	capture := new(captureRegistrar)
+	app := kratos.New(append(opts, kratos.Registrar(capture))...)
+	require.ErrorIs(t, app.Run(), errRegistration)
+	require.NotNil(t, capture.instance)
+
+	return capture.instance
+}
+
+func TestRegistrationContract(t *testing.T) {
+	t.Parallel()
+
+	a := NewAdmission()
+	s := accountInstance(t, a, "account")
+	require.Regexp(t, "^[A-Z2-7]{26}$", s.ID)
+	require.Equal(t, a.Status().ID, s.ID)
+	require.True(t, validRegistration(s, a.ID()))
+	raw, err := json.Marshal(s)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"id":"`+s.ID+`","name":"lares.account.interface","version":"v0.0.1",
+		"metadata":{"profile":"DEV","color":"local","node":"account","ver":"v0.0.1",
+			"svc":"lares.account.interface","pantheon.boot":"`+s.ID+`"},
+		"endpoints":["http://127.0.0.1:8100","grpc://127.0.0.1:9100"]
+	}`, string(raw))
+
+	for name, change := range map[string]func(*registry.ServiceInstance){
+		"wrong generation": func(s *registry.ServiceInstance) { s.ID = NewAdmission().ID() },
+		"wrong boot":       func(s *registry.ServiceInstance) { s.Metadata["pantheon.boot"] = NewAdmission().ID() },
+		"legacy":           func(s *registry.ServiceInstance) { s.Metadata["boot"] = s.ID },
+		"missing node":     func(s *registry.ServiceInstance) { delete(s.Metadata, "node") },
+		"invalid node":     func(s *registry.ServiceInstance) { s.Metadata["node"] = "account/other" },
+		"wrong version":    func(s *registry.ServiceInstance) { s.Metadata["ver"] = "v0.0.2" },
+		"health":           func(s *registry.ServiceInstance) { s.Endpoints = append(s.Endpoints, "http://127.0.0.1:8000") },
+		"wrong port":       func(s *registry.ServiceInstance) { s.Endpoints[0] = "http://127.0.0.1:8000" },
+		"noncanonical":     func(s *registry.ServiceInstance) { s.Endpoints[0] = "http://127.0.0.1:08100" },
+		"wrong host":       func(s *registry.ServiceInstance) { s.Endpoints[1] = "grpc://127.0.0.2:9100" },
+	} {
+		bad := accountInstance(t, a, "account")
+		change(bad)
+
+		r := registrar{admission: a, dependencies: func(context.Context) bool {
+			t.Errorf("%s reached dependency checks", name)
+			return false
+		}}
+		require.ErrorIs(t, r.Register(t.Context(), bad), errRegistration, name)
+		require.False(t, a.enter(), name)
+	}
+}
 
 type testRegistry struct {
 	etcdclient.KV
 	etcdclient.Lease
-	response *etcdclient.GetResponse
-	readErr  error
-	ttl      int64
-	revoked  etcdclient.LeaseID
+	items            map[string]*mvccpb.KeyValue
+	readErr, keepErr error
+	ack              etcdclient.LeaseKeepAliveResponse
+	revoked          etcdclient.LeaseID
 }
 
-func (s *testRegistry) Get(_ context.Context, key string, _ ...etcdclient.OpOption) (*etcdclient.GetResponse, error) {
-	if key != "/microservices/account/self" {
-		return nil, errors.New("wrong registration key")
+type testRead struct {
+	etcdclient.Txn
+	source *testRegistry
+	ops    []etcdclient.Op
+}
+
+func (s *testRegistry) Txn(context.Context) etcdclient.Txn {
+	return &testRead{source: s}
+}
+
+func (tx *testRead) Then(ops ...etcdclient.Op) etcdclient.Txn {
+	tx.ops = ops
+	return tx
+}
+
+func (tx *testRead) Commit() (*etcdclient.TxnResponse, error) {
+	result := &etcdclient.TxnResponse{Succeeded: true}
+
+	for _, op := range tx.ops {
+		if !op.IsGet() || len(op.RangeBytes()) != 0 {
+			return nil, errors.New("expected exact registration read")
+		}
+
+		resp := &etcdserverpb.RangeResponse{}
+		if item := tx.source.items[string(op.KeyBytes())]; item != nil {
+			resp.Kvs = []*mvccpb.KeyValue{item}
+		}
+
+		result.Responses = append(result.Responses, &etcdserverpb.ResponseOp{
+			Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: resp},
+		})
 	}
 
-	return s.response, s.readErr
+	return result, tx.source.readErr
 }
 
 func (s *testRegistry) KeepAliveOnce(_ context.Context, id etcdclient.LeaseID) (*etcdclient.LeaseKeepAliveResponse, error) {
-	return &etcdclient.LeaseKeepAliveResponse{ID: id, TTL: s.ttl}, nil
+	if id != 17 {
+		return nil, errors.New("wrong lease")
+	}
+
+	return &s.ack, s.keepErr
 }
 
 func (s *testRegistry) Revoke(_ context.Context, id etcdclient.LeaseID) (*etcdclient.LeaseRevokeResponse, error) {
@@ -41,30 +143,48 @@ func (s *testRegistry) Revoke(_ context.Context, id etcdclient.LeaseID) (*etcdcl
 func TestRegistrationProof(t *testing.T) {
 	t.Parallel()
 
-	for _, lost := range []string{"missing", "lease", "endpoint", "revision"} {
+	for _, lost := range []string{
+		"missing", "lease", "endpoint", "revision", "slot", "pending lease", "pending creation",
+		"pending revision", "pending version", "pending boot", "lost lease", "wrong ack", "expired",
+	} {
 		a := NewAdmission()
-		item := &mvccpb.KeyValue{Lease: 17, ModRevision: 7, Value: []byte("endpoint")}
-		source := &testRegistry{response: &etcdclient.GetResponse{Kvs: []*mvccpb.KeyValue{item}}, ttl: 15}
+		source := &testRegistry{items: make(map[string]*mvccpb.KeyValue), ack: etcdclient.LeaseKeepAliveResponse{ID: 17, TTL: 15}}
 		db := true
+
 		r := &registrar{client: &etcdclient.Client{KV: source, Lease: source}, admission: a,
-			key: "/microservices/account/self", lease: 17, revision: 7, value: []byte("endpoint"), dependencies: func(context.Context) bool { return db }}
+			keys:  [3]registrationKey{{"instance", "endpoint", 17}, {"slot", a.ID(), 17}, {"pending", a.ID(), 0}},
+			lease: 17, revision: 7, dependencies: func(context.Context) bool { return db }}
+		for _, item := range r.keys {
+			source.items[item.key] = &mvccpb.KeyValue{
+				Key: []byte(item.key), Value: []byte(item.value), Lease: int64(item.lease),
+				CreateRevision: 7, ModRevision: 7, Version: 1,
+			}
+		}
+
 		check := func(want string) {
 			t.Helper()
 			a.refresh(time.Now(), r.check(t.Context()))
 			require.Equal(t, want, a.Status().State, lost)
 		}
 		check("ready")
+		require.ErrorIs(t, r.Deregister(t.Context(), &registry.ServiceInstance{ID: NewAdmission().ID()}), errRegistration)
+		require.Zero(t, source.revoked)
 
 		source.readErr = context.DeadlineExceeded
 
 		check("unavailable")
 
 		source.readErr = nil
-		source.ttl = 1
+		source.keepErr = context.DeadlineExceeded
 
 		check("unavailable")
 
-		source.ttl = 15
+		source.keepErr = nil
+		source.ack.TTL = 1
+
+		check("unavailable")
+
+		source.ack.TTL = 15
 		db = false
 
 		check("unavailable")
@@ -75,19 +195,37 @@ func TestRegistrationProof(t *testing.T) {
 
 		switch lost {
 		case "missing":
-			source.response.Kvs = nil
+			delete(source.items, "instance")
 		case "lease":
-			item.Lease++
+			source.items["instance"].Lease++
 		case "endpoint":
-			item.Value = []byte("different")
+			source.items["instance"].Value = []byte("different")
 		case "revision":
-			item.ModRevision++
+			source.items["instance"].ModRevision++
+		case "slot":
+			source.items["slot"].Lease++
+		case "pending lease":
+			source.items["pending"].Lease++
+		case "pending creation":
+			source.items["pending"].CreateRevision--
+		case "pending revision":
+			source.items["pending"].ModRevision++
+		case "pending version":
+			source.items["pending"].Version++
+		case "pending boot":
+			source.items["pending"].Value = []byte("other")
+		case "lost lease":
+			source.keepErr = rpctypes.ErrLeaseNotFound
+		case "wrong ack":
+			source.ack.ID++
+		case "expired":
+			source.ack.TTL = 0
 		}
 
 		check("failed")
 		a.refresh(time.Now(), true)
 		require.False(t, a.enter())
-		require.ErrorIs(t, r.Deregister(t.Context(), &registry.ServiceInstance{}), errRegistration)
+		require.ErrorIs(t, r.Deregister(t.Context(), &registry.ServiceInstance{ID: a.ID()}), errRegistration)
 		require.Equal(t, etcdclient.LeaseID(17), source.revoked)
 	}
 }
@@ -97,7 +235,7 @@ func TestRegistrationRequiresDependencies(t *testing.T) {
 
 	a := NewAdmission()
 	r := registrar{admission: a, dependencies: func(context.Context) bool { return false }}
-	err := r.Register(t.Context(), &registry.ServiceInstance{ID: a.ID(), Name: "account"})
+	err := r.Register(t.Context(), accountInstance(t, a, "account"))
 	require.ErrorIs(t, err, errRegistration)
 	require.False(t, a.enter())
 }

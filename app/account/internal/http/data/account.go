@@ -39,7 +39,7 @@ func NewAccountData(store *data.Data, _ *slog.Logger) (domain.AccountRepo, error
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if err := d.ensureAccounts(ctx, store.Database, "verify"); err != nil {
+	if err := d.verifyAccounts(ctx, store.Database); err != nil {
 		return nil, err
 	}
 

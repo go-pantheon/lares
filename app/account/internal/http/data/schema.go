@@ -8,9 +8,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/xid"
-	"github.com/go-pantheon/lares/app/account/internal/conf"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -97,29 +95,6 @@ func validAccountSequence(high, last int64, called bool) bool {
 	return last >= firstAccountID && last > high && last <= xid.MaxGameID
 }
 
-// InitAccounts is the one-shot Job entry. It has no Redis, registry or business dependencies.
-func InitAccounts(ctx context.Context, cfg *conf.Data, labelZone uint32) error {
-	zone, err := accountZone(labelZone)
-	if err != nil {
-		return err
-	}
-
-	config := cfg.GetPostgresql()
-	if strings.TrimSpace(config.GetDatabase()) == "" || config.GetSource() == "" {
-		return xerrors.APIDBFailed("accounts database configuration required")
-	}
-
-	db, closeDB, err := pg.NewDBSimple(config.Source, config.Database)
-	if err != nil {
-		return xerrors.APIDBFailed("accounts database connection failed")
-	}
-	defer closeDB()
-
-	d := accountData{db: db, zone: zone}
-
-	return d.ensureAccounts(ctx, config.Database, "init")
-}
-
 type schemaPlan struct {
 	mode, role, begin string
 }
@@ -137,12 +112,12 @@ func accountTransaction(mode string) (schemaPlan, error) {
 	}
 }
 
-func (d *accountData) ensureAccounts(ctx context.Context, database, mode string) error {
+func (d *accountData) verifyAccounts(ctx context.Context, database string) error {
 	if strings.TrimSpace(database) == "" {
 		return xerrors.APIDBFailed("accounts database is required")
 	}
 
-	plan, err := accountTransaction(mode)
+	plan, err := accountTransaction("verify")
 	if err != nil {
 		return err
 	}

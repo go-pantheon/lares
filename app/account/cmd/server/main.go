@@ -32,15 +32,6 @@ import (
 )
 
 func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, logger *slog.Logger, admission *server.Admission) (*kratos.App, func(), error) {
-	md := map[string]string{
-		profile.ServiceKey: label.Service,
-		profile.ProfileKey: label.Profile,
-		profile.VersionKey: label.Version,
-		profile.ColorKey:   label.Color,
-		profile.NodeKey:    label.Node,
-		"boot":             admission.ID(),
-	}
-
 	health.HandleFunc("/readyz", admission.Ready)
 	// Endpoint binds the actual Kratos listener. Register business endpoints only.
 	if _, err := health.Endpoint(); err != nil {
@@ -68,18 +59,16 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 		return nil, nil, err
 	}
 
-	return kratos.New(
-		kratos.ID(admission.ID()),
-		kratos.Name(label.Service),
-		kratos.Version(label.Version),
-		kratos.Metadata(md),
+	opts := admission.Registration(label, httpURL, grpcURL)
+	opts = append(opts,
 		kratos.Logger(logger),
 		kratos.Server(health, hs, gs),
-		kratos.Endpoint(httpURL, grpcURL),
 		kratos.Registrar(rr),
 		kratos.BeforeStop(admission.Stop),
 		kratos.StopTimeout(5*time.Second),
-	), cleanup, nil
+	)
+
+	return kratos.New(opts...), cleanup, nil
 }
 
 func main() {

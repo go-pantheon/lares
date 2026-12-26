@@ -206,6 +206,7 @@ func TestAccountDDL(t *testing.T) {
 type schemaTx struct {
 	pgx.Tx
 	existing, permitted, wrongDB, extra, unknown bool
+	wrongIndex                                   bool
 	role                                         string
 	commands                                     []string
 	commits, rollbacks                           int
@@ -233,7 +234,12 @@ func (tx *schemaTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row
 			constraints = append(constraints, "(channel > 0)")
 		}
 
-		return accountRow{values: []any{true, true, constraints, true, true}}
+		indexes := []string{"primary account_id", "identity username", "identity apple", "identity google", "identity facebook"}
+		if tx.wrongIndex {
+			indexes[1] = "identity state"
+		}
+
+		return accountRow{values: []any{true, true, constraints, indexes, true}}
 	case accountRows:
 		return accountRow{values: []any{int64(0), true, int64(1001), false}}
 	default:
@@ -274,6 +280,7 @@ func TestAccountStartupTransaction(t *testing.T) {
 		{"empty", "verify", schemaTx{role: "pantheon", permitted: true}, false, false, false},
 		{"insufficient rights", "verify", schemaTx{role: "pantheon", existing: true}, false, false, false},
 		{"bad check", "verify", schemaTx{role: "pantheon", existing: true, permitted: true, extra: true}, false, false, false},
+		{"bad index", "verify", schemaTx{role: "pantheon", existing: true, permitted: true, wrongIndex: true}, false, false, false},
 		{"restart", "verify", schemaTx{role: "pantheon", existing: true, permitted: true}, false, true, true},
 	} {
 		plan, err := accountTransaction(tc.mode)
