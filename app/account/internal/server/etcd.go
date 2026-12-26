@@ -239,10 +239,11 @@ func (r *registrar) Deregister(ctx context.Context, s *registry.ServiceInstance)
 		return errRegistration
 	}
 
-	// Kratos replaces BeforeStop's result with Deregister's result.
-	drainErr := r.admission.Stop(ctx)
+	r.admission.waitForDrain(ctx)
 	r.stop()
 
+	// Kratos uses this result even if the last monitor check failed after BeforeStop.
+	drainErr := r.admission.stopError()
 	if r.lease == etcdclient.NoLease {
 		return drainErr
 	}

@@ -37,7 +37,7 @@ func InitAccounts(ctx context.Context, cfg *conf.Data, labelZone uint32) error {
 	}
 
 	source, err := pgx.ParseConfig(config.Source)
-	if err != nil || source.User != plan.role || source.Database != config.Database || config.Database != "pantheon" {
+	if err != nil || !plan.matchesDatabase(source, config.Database) {
 		return xerrors.APIDBFailed("accounts database configuration mismatch")
 	}
 

@@ -87,6 +87,8 @@ type testRegistry struct {
 	etcdclient.Lease
 	items            map[string]*mvccpb.KeyValue
 	readErr, keepErr error
+	afterRead        func()
+	revokeErr        error
 	ack              etcdclient.LeaseKeepAliveResponse
 	revoked          etcdclient.LeaseID
 }
@@ -124,6 +126,10 @@ func (tx *testRead) Commit() (*etcdclient.TxnResponse, error) {
 		})
 	}
 
+	if tx.source.afterRead != nil {
+		tx.source.afterRead()
+	}
+
 	return result, tx.source.readErr
 }
 
@@ -137,7 +143,95 @@ func (s *testRegistry) KeepAliveOnce(_ context.Context, id etcdclient.LeaseID) (
 
 func (s *testRegistry) Revoke(_ context.Context, id etcdclient.LeaseID) (*etcdclient.LeaseRevokeResponse, error) {
 	s.revoked = id
-	return &etcdclient.LeaseRevokeResponse{}, nil
+	return &etcdclient.LeaseRevokeResponse{}, s.revokeErr
+}
+
+func registrationFixture(a *Admission, deps func(context.Context) bool) (*registrar, *testRegistry) {
+	source := &testRegistry{items: make(map[string]*mvccpb.KeyValue), ack: etcdclient.LeaseKeepAliveResponse{ID: 17, TTL: 15}}
+	r := &registrar{client: &etcdclient.Client{KV: source, Lease: source}, admission: a,
+		keys:  [3]registrationKey{{"instance", "endpoint", 17}, {"slot", a.ID(), 17}, {"pending", a.ID(), 0}},
+		lease: 17, revision: 7, dependencies: deps}
+
+	for _, item := range r.keys {
+		source.items[item.key] = &mvccpb.KeyValue{
+			Key: []byte(item.key), Value: []byte(item.value), Lease: int64(item.lease),
+			CreateRevision: 7, ModRevision: 7, Version: 1,
+		}
+	}
+
+	return r, source
+}
+
+func TestDeregisterFinalMonitorCheck(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		missing bool
+		readErr error
+		wantErr error
+		state   string
+	}{
+		{"drained", false, nil, nil, "drained"},
+		{"canceled read", false, context.Canceled, nil, "drained"},
+		{"lost slot", true, nil, errRegistration, "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := NewAdmission()
+			r, source := registrationFixture(a, func(context.Context) bool { return true })
+			a.refresh(time.Now(), true)
+			require.NoError(t, a.Stop(t.Context()))
+
+			if tc.missing {
+				delete(source.items, "slot")
+			}
+
+			// Hold the completed snapshot until Deregister cancels the monitor.
+			watch, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			read := make(chan struct{})
+			source.readErr = tc.readErr
+			source.afterRead = func() {
+				close(read)
+				<-watch.Done()
+			}
+			r.cancel = cancel
+			r.wg.Go(func() { r.monitor(watch) })
+			<-read
+			require.Equal(t, "drained", a.Status().State)
+
+			err := r.Deregister(t.Context(), &registry.ServiceInstance{ID: a.ID()})
+			require.Equal(t, r.lease, source.revoked)
+			require.Equal(t, tc.state, a.Status().State)
+			require.False(t, a.enter())
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestDeregisterJoinsDrainAndRevokeErrors(t *testing.T) {
+	t.Parallel()
+
+	a := NewAdmission()
+	r, source := registrationFixture(a, func(context.Context) bool { return true })
+	source.revokeErr = errors.New("revoke failed")
+
+	a.refresh(time.Now(), true)
+	require.True(t, a.enter())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, a.Stop(ctx), context.Canceled)
+	a.leave()
+
+	err := r.Deregister(t.Context(), &registry.ServiceInstance{ID: a.ID()})
+	require.Equal(t, r.lease, source.revoked)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, errRegistration)
+	require.NotErrorIs(t, err, source.revokeErr)
 }
 
 func TestRegistrationProof(t *testing.T) {
@@ -148,18 +242,8 @@ func TestRegistrationProof(t *testing.T) {
 		"pending revision", "pending version", "pending boot", "lost lease", "wrong ack", "expired",
 	} {
 		a := NewAdmission()
-		source := &testRegistry{items: make(map[string]*mvccpb.KeyValue), ack: etcdclient.LeaseKeepAliveResponse{ID: 17, TTL: 15}}
 		db := true
-
-		r := &registrar{client: &etcdclient.Client{KV: source, Lease: source}, admission: a,
-			keys:  [3]registrationKey{{"instance", "endpoint", 17}, {"slot", a.ID(), 17}, {"pending", a.ID(), 0}},
-			lease: 17, revision: 7, dependencies: func(context.Context) bool { return db }}
-		for _, item := range r.keys {
-			source.items[item.key] = &mvccpb.KeyValue{
-				Key: []byte(item.key), Value: []byte(item.value), Lease: int64(item.lease),
-				CreateRevision: 7, ModRevision: 7, Version: 1,
-			}
-		}
+		r, source := registrationFixture(a, func(context.Context) bool { return db })
 
 		check := func(want string) {
 			t.Helper()

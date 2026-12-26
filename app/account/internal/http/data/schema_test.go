@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -80,6 +81,35 @@ func TestAccountTransaction(t *testing.T) {
 	if _, err := accountTransaction("1"); err == nil {
 		t.Fatal("legacy flag accepted")
 	}
+}
+
+func TestAccountDatabaseIdentity(t *testing.T) {
+	verify, err := accountTransaction("verify")
+	require.NoError(t, err)
+	job, err := accountTransaction("init")
+	require.NoError(t, err)
+
+	source := &pgx.ConnConfig{Config: pgconn.Config{Database: "archived", User: "pantheon"}}
+
+	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+	require.False(t, verify.matchesDatabase(source, "archived"))
+
+	source.Database = "pantheon"
+	require.True(t, verify.matchesDatabase(source, "pantheon"))
+	require.False(t, verify.matchesDatabase(source, "archived"))
+
+	require.NoError(t, os.Unsetenv("PANTHEON_SCHEMA_MODE"))
+
+	source.Database = "archived"
+	require.True(t, verify.matchesDatabase(source, "archived"))
+	require.False(t, verify.matchesDatabase(source, "pantheon"))
+
+	source.User = "pantheon_init"
+	require.False(t, verify.matchesDatabase(source, "archived"))
+	require.False(t, job.matchesDatabase(source, "archived"))
+
+	source.Database = "pantheon"
+	require.True(t, job.matchesDatabase(source, "pantheon"))
 }
 
 func TestAccountTargetMismatch(t *testing.T) {

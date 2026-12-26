@@ -180,12 +180,20 @@ func (a *Admission) drain(id string) bool {
 }
 
 func (a *Admission) Stop(ctx context.Context) error {
+	a.waitForDrain(ctx)
+	return a.stopError()
+}
+
+func (a *Admission) waitForDrain(ctx context.Context) {
 	a.drain(a.id)
 	select {
 	case <-a.done:
 	case <-ctx.Done():
 		a.fail(ctx.Err())
 	}
+}
+
+func (a *Admission) stopError() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 

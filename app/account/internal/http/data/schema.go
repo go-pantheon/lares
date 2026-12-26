@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -99,6 +100,18 @@ type schemaPlan struct {
 	mode, role, begin string
 }
 
+func (p schemaPlan) matchesDatabase(source *pgx.ConnConfig, database string) bool {
+	if source.Database != database || source.User != p.role {
+		return false
+	}
+
+	// Deployment sets the mode explicitly. Only ordinary verification without
+	// that setting may use a custom database name.
+	_, explicit := os.LookupEnv("PANTHEON_SCHEMA_MODE")
+
+	return database == "pantheon" || (p.mode == "verify" && !explicit)
+}
+
 func accountTransaction(mode string) (schemaPlan, error) {
 	switch mode {
 	case "init":
@@ -125,7 +138,7 @@ func (d *accountData) verifyAccounts(ctx context.Context, database string) error
 	pool := d.db.GetPool()
 	config := pool.Config().ConnConfig
 
-	if config.Database != database || config.User != plan.role {
+	if !plan.matchesDatabase(config, database) {
 		return xerrors.APIDBFailed("accounts database configuration mismatch")
 	}
 
