@@ -52,6 +52,7 @@ func TestInitCommand(t *testing.T) {
 		{"batch", "init", "synthetic", `{"label":{"zone":1},"data":{}}`, nil},
 		{"database_config", "init", batch, `{"label":{},"data":{}}`, nil},
 		{"dsn", "init", batch, `{"label":{},"data":{"postgresql":{"database":"pantheon","source":"postgresql://%xx"}}}`, nil},
+		{"network_preflight", "init", batch, strings.Replace(valid, "HOSTPORT", "postgres:5432", 1), nil},
 		{"target_connect", "init", batch, valid, nil},
 		{"management_connect", "init", batch, valid, nil},
 		{"database_identity", "init", batch, valid, nil},
@@ -89,10 +90,15 @@ func TestInitCommand(t *testing.T) {
 			require.NotNil(t, cmd.ProcessState)
 			require.Equal(t, 1, cmd.ProcessState.ExitCode())
 
-			if tc.stage == "" {
+			switch tc.stage {
+			case "":
 				require.Contains(t, string(output), "account command failed")
 				require.NotContains(t, string(output), "stage=")
-			} else {
+			case "network_preflight":
+				const want = "account init network first=invalid_ip last=invalid_ip attempts=0 driver=none\naccount init failed stage=network_preflight\n"
+
+				require.True(t, string(output) == want, "unexpected network diagnostic")
+			default:
 				require.True(t, string(output) == "account init failed stage="+tc.stage+"\n", "unexpected diagnostic output")
 			}
 		})

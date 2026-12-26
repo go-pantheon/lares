@@ -2,6 +2,8 @@ package data
 
 import (
 	"context"
+	"io"
+	"net"
 	"os"
 	"regexp"
 	"strings"
@@ -16,6 +18,13 @@ var accountBatch = regexp.MustCompile("^[0-9a-f]{32}$")
 
 // InitAccounts runs only in the one-shot Job. Never retry an unconfirmed step.
 func InitAccounts(ctx context.Context, cfg *conf.Data, labelZone uint32) error {
+	resolver := net.Resolver{PreferGo: true, StrictErrors: true}
+	n := initNetwork{lookup: resolver.LookupHost, dial: (&net.Dialer{}).DialContext}
+
+	return n.initialize(ctx, cfg, labelZone, os.Stderr)
+}
+
+func (n *initNetwork) initialize(ctx context.Context, cfg *conf.Data, labelZone uint32, out io.Writer) error {
 	zone, err := accountZone(labelZone)
 	if err != nil {
 		return err
@@ -36,13 +45,42 @@ func InitAccounts(ctx context.Context, cfg *conf.Data, labelZone uint32) error {
 		return err
 	}
 
+	ip, bound := os.LookupEnv("ACCOUNT_INIT_POSTGRES_IP")
+	strict := bound || deployedInit()
+
+	if strict && !serviceDSN(config.Source) {
+		return xerrors.APIDBFailed("accounts database configuration mismatch")
+	}
+
 	source, err := pgx.ParseConfig(config.Source)
 	if err != nil || !plan.matchesDatabase(source, config.Database) {
 		return xerrors.APIDBFailed("accounts database configuration mismatch")
 	}
 
+	if !safeInitHosts(source, bound) {
+		return xerrors.APIDBFailed("accounts database configuration mismatch")
+	}
+
+	if strict || requiresBinding(source.Host) {
+		n.driver = "none"
+		defer n.report(out)
+
+		if !validServiceIP(ip) {
+			n.first, n.last = "invalid_ip", "invalid_ip"
+
+			return xerrors.APIDBFailed("accounts network preflight failed")
+		}
+
+		if !n.prepare(ctx, ip) {
+			return xerrors.APIDBFailed("accounts network preflight failed")
+		}
+
+		n.pin(source, ip)
+	}
+
 	target, err := pgx.ConnectConfig(ctx, source)
 	if err != nil {
+		n.driver = driverClass(err)
 		return xerrors.APIDBFailed("accounts database connection failed")
 	}
 
@@ -51,8 +89,13 @@ func InitAccounts(ctx context.Context, cfg *conf.Data, labelZone uint32) error {
 	management := target.Config()
 	management.Database = "postgres"
 
+	if bound {
+		n.pin(management, ip)
+	}
+
 	control, err := pgx.ConnectConfig(ctx, management)
 	if err != nil {
+		n.driver = driverClass(err)
 		return xerrors.APIDBFailed("accounts management connection failed")
 	}
 

@@ -16,6 +16,8 @@ func InitFailureStage(err error) string {
 	}
 
 	switch failure.Message {
+	case "accounts network preflight failed":
+		return "network_preflight"
 	case "account zone out of range":
 		return "zone"
 	case "accounts initialization batch invalid":
