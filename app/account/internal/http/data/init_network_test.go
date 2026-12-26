@@ -95,7 +95,8 @@ const serviceSource = "postgresql://pantheon_init@postgres:5432/pantheon?sslmode
 func TestBinding(t *testing.T) {
 	t.Parallel()
 
-	for _, ip := range []string{"", "::1", "::ffff:192.0.2.1", "0.0.0.0", "127.0.0.1", "224.0.0.1", "192.0.2.1:5432"} {
+	for _, ip := range []string{"", "::1", "::ffff:192.0.2.1", "0.0.0.0", "0.1.2.3", "127.0.0.1",
+		"169.254.1.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "192.0.2.1:5432"} {
 		require.False(t, validServiceIP(ip))
 	}
 
@@ -218,6 +219,28 @@ func TestPreflightErrors(t *testing.T) {
 		n := initNetwork{lookup: func(context.Context, string) ([]string, error) { return nil, err }}
 		require.Equal(t, want, n.probe(t.Context(), serviceIP))
 	}
+}
+
+func TestCancellationAfterProbe(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	n := initNetwork{driver: "none"}
+
+	cancel()
+	n.recordProbe(ctx, "ready")
+
+	var out strings.Builder
+
+	n.report(&out)
+	require.Equal(t, "account init network first=tcp_timeout last=tcp_timeout attempts=1 driver=none\n", out.String())
+
+	previous := initNetwork{}
+	previous.recordProbe(t.Context(), "dns_temporary")
+	previous.recordProbe(ctx, "ready")
+	require.Equal(t, "dns_temporary", previous.first)
+	require.Equal(t, "tcp_timeout", previous.last)
+	require.Equal(t, 2, previous.attempts)
 }
 
 func TestProbeBudget(t *testing.T) {

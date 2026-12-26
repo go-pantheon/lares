@@ -32,7 +32,13 @@ func (n *initNetwork) report(w io.Writer) {
 
 func validServiceIP(value string) bool {
 	ip, err := netip.ParseAddr(value)
-	return err == nil && ip.Is4() && ip.IsGlobalUnicast() && !ip.IsLoopback()
+	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+		return false
+	}
+
+	first := ip.As4()[0]
+
+	return first != 0 && first < 240
 }
 
 func serviceDSN(raw string) bool {
@@ -79,29 +85,33 @@ func requiresBinding(host string) bool {
 	return !ip.IsLoopback() && host != "localhost"
 }
 
+// Finalize the attempt before publishing either end of its diagnostic.
+func (n *initNetwork) recordProbe(ctx context.Context, result string) {
+	if result == "ready" && ctx.Err() != nil {
+		result = "tcp_timeout"
+	}
+
+	n.attempts++
+	n.last = result
+
+	if n.attempts == 1 {
+		n.first = result
+	}
+}
+
 func (n *initNetwork) prepare(parent context.Context, ip string) bool {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
 	for {
 		attempt, stop := context.WithTimeout(ctx, time.Second)
-		n.last = n.probe(attempt, ip)
+		result := n.probe(attempt, ip)
 
 		stop()
-
-		n.attempts++
-
-		if n.attempts == 1 {
-			n.first = n.last
-		}
+		n.recordProbe(ctx, result)
 
 		switch n.last {
 		case "ready":
-			if ctx.Err() != nil {
-				n.last = "tcp_timeout"
-				return false
-			}
-
 			return true
 		case "dns_temporary", "dns_timeout", "tcp_timeout", "tcp_refused", "tcp_reset":
 			select {
