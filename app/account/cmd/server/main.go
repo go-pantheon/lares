@@ -73,17 +73,21 @@ func main() {
 		exitOnError(controlCommand(args, os.Stdout, server.Control))
 		return
 	}
+
 	raw, present := os.LookupEnv("PANTHEON_SCHEMA_MODE")
 	diagnostic := raw == "init" || (os.Getenv("PANTHEON_NODE") == "account-init" && present && raw != "verify")
+
 	if diagnostic {
 		// Kratos logs raw config on decode failure. Keep watchers silent until process exit.
 		slog.SetDefault(slog.New(slog.DiscardHandler))
 	}
+
 	stage, err := run(args, raw, present)
 	if diagnostic && err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "account init failed stage="+stage)
 		os.Exit(1)
 	}
+
 	exitOnError(err)
 }
 
@@ -171,6 +175,7 @@ func run(args []string, rawMode string, present bool) (string, error) {
 		defer cancel()
 
 		err := accountdata.InitAccounts(ctx, bc.Data, bc.Label.Zone)
+
 		return accountdata.InitFailureStage(err), err
 	}
 

@@ -15,27 +15,29 @@ import (
 )
 
 func TestInitCommand(t *testing.T) {
+	t.Parallel()
+
 	if os.Getenv("LARES_INIT_CHILD") == "1" {
 		os.Args = append([]string{"account"}, os.Args[3:]...)
+
 		main()
+
 		return
 	}
+
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	dir := t.TempDir()
-	mount := filepath.Join(dir, "conf")
-	version := filepath.Join(mount, "..synthetic")
-	require.NoError(t, os.MkdirAll(version, 0700))
-	require.NoError(t, os.Symlink("..synthetic", filepath.Join(mount, "..data")))
-	require.NoError(t, os.Symlink("..data/config.json", filepath.Join(mount, "config.json")))
+
 	const batch = "0123456789abcdef0123456789abcdef"
+
 	const valid = `{
    "label":{"service":"lares.account.interface","profile":"DEV","zone":1,"node":"${NODE}"},
    "server":{"health":"0.0.0.0:8000","http":{"addr":"${POD_IP}:8100","timeout":"5s"}},
    "data":{"redis":{"dial_timeout":"2s"},
      "postgresql":{"database":"pantheon","dial_timeout":"5s",
-       "source":"postgresql://pantheon_init:synthetic@HOSTPORT/pantheon?sslmode=disable"}}
+       "source":"postgresql://pantheon_init@HOSTPORT/pantheon?sslmode=disable"}}
  }`
+
 	for _, tc := range []struct {
 		stage, mode, id, body string
 		args                  []string
@@ -56,31 +58,37 @@ func TestInitCommand(t *testing.T) {
 		{"", "verify", batch, `{}`, nil},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
+			t.Parallel()
+
 			body := tc.body
 			if body == valid {
 				body = strings.Replace(body, "HOSTPORT", syntheticTarget(t, tc.stage), 1)
 			}
-			file := filepath.Join(version, "config.json")
-			require.NoError(t, os.WriteFile(file, []byte(body), 0600))
-			require.NoError(t, os.Chmod(file, 0440))
-			t.Cleanup(func() { require.NoError(t, os.Remove(file)) })
+
+			dir := syntheticConfigDir(t, body)
+
 			args := tc.args
 			if args == nil {
 				args = []string{"-conf", "conf"}
 			}
+
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, exe, append([]string{"-test.run=^TestInitCommand$", "--"}, args...)...)
+
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestInitCommand$", "--")
+			cmd.Args = append(cmd.Args, args...)
 			cmd.Dir = dir
 			cmd.Env = []string{
 				"LARES_INIT_CHILD=1", "GOMAXPROCS=2",
 				"PANTHEON_SCHEMA_MODE=" + tc.mode, "PANTHEON_RUN_ID=" + tc.id,
 				"PANTHEON_NODE=account-init", "PANTHEON_POD_IP=127.0.0.1",
 			}
+
 			output, err := cmd.CombinedOutput()
 			require.Error(t, err)
 			require.NotNil(t, cmd.ProcessState)
 			require.Equal(t, 1, cmd.ProcessState.ExitCode())
+
 			if tc.stage == "" {
 				require.Contains(t, string(output), "account command failed")
 				require.NotContains(t, string(output), "stage=")
@@ -91,48 +99,78 @@ func TestInitCommand(t *testing.T) {
 	}
 }
 
+func syntheticConfigDir(t *testing.T, body string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	mount := filepath.Join(dir, "conf")
+	version := filepath.Join(mount, "..synthetic")
+	require.NoError(t, os.MkdirAll(version, 0700))
+	require.NoError(t, os.Symlink("..synthetic", filepath.Join(mount, "..data")))
+	require.NoError(t, os.Symlink("..data/config.json", filepath.Join(mount, "config.json")))
+
+	file := filepath.Join(version, "config.json")
+	require.NoError(t, os.WriteFile(file, []byte(body), 0o400))
+
+	return dir
+}
+
 // Accept only synthetic startup messages. No database or SQL execution.
 func syntheticTarget(t *testing.T, stage string) string {
 	t.Helper()
+
 	var lc net.ListenConfig
 	listener, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+
 	done := make(chan struct{})
+
 	t.Cleanup(func() {
 		err := listener.Close()
+
 		<-done
 		require.NoError(t, err)
 	})
+
 	go func() {
 		defer close(done)
+
 		for i, db := range []string{"pantheon", "postgres"} {
 			conn, err := listener.Accept()
 			if err != nil {
 				t.Error("missing startup")
 				return
 			}
+
 			defer func() { _ = conn.Close() }()
+
 			if conn.SetDeadline(time.Now().Add(4*time.Second)) != nil {
 				t.Error("deadline failed")
 				return
 			}
+
 			peer := pgproto3.NewBackend(conn, conn)
 			msg, err := peer.ReceiveStartupMessage()
 			start, ok := msg.(*pgproto3.StartupMessage)
+
 			if err != nil || !ok || start.Parameters["database"] != db || start.Parameters["user"] != "pantheon_init" {
 				t.Error("unexpected startup")
 				return
 			}
+
 			if stage == "target_connect" || (stage == "management_connect" && i == 1) {
 				return
 			}
+
 			peer.Send(&pgproto3.AuthenticationOk{})
 			peer.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+
 			if peer.Flush() != nil {
 				t.Error("startup reply failed")
 				return
 			}
 		}
 	}()
+
 	return listener.Addr().String()
 }

@@ -14,6 +14,7 @@ func InitFailureStage(err error) string {
 	if !errors.As(err, &failure) || failure == nil || !failure.Is(xerrors.ErrAPIDBFailed) {
 		return "unknown"
 	}
+
 	switch failure.Message {
 	case "account zone out of range":
 		return "zone"

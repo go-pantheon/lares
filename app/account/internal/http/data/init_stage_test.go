@@ -12,6 +12,7 @@ import (
 
 func TestInitFailureStage(t *testing.T) {
 	t.Parallel()
+
 	for message, want := range map[string]string{
 		"account zone out of range":                        "zone",
 		"accounts initialization batch invalid":            "batch",
@@ -42,6 +43,7 @@ func TestInitFailureStage(t *testing.T) {
 		require.Equal(t, want, InitFailureStage(err))
 		require.ErrorIs(t, err, xerrors.ErrAPIDBFailed)
 	}
+
 	for _, err := range []error{nil, errors.New("accounts creation failed"), xerrors.APIParamInvalid("accounts creation failed")} {
 		require.Equal(t, "unknown", InitFailureStage(err))
 	}
@@ -53,14 +55,18 @@ func (tx ddlFailureTx) Exec(ctx context.Context, sql string, args ...any) (pgcon
 	if sql == accountDDL(7) {
 		return pgconn.CommandTag{}, errors.New("synthetic")
 	}
+
 	return tx.schemaTx.Exec(ctx, sql, args...)
 }
 
 func TestInitTransactionStages(t *testing.T) {
 	t.Parallel()
+
 	plan, err := accountTransaction("init")
 	require.NoError(t, err)
+
 	d := accountData{zone: 7}
+
 	for stage, tx := range map[string]*schemaTx{
 		"target":       {role: plan.role, wrongDB: true},
 		"policy":       {role: plan.role, existing: true},
@@ -69,11 +75,13 @@ func TestInitTransactionStages(t *testing.T) {
 		"commit":       {role: plan.role, unknown: true},
 	} {
 		var failure error
+
 		if stage == "ddl" {
 			failure = d.checkAccounts(t.Context(), ddlFailureTx{tx}, "expected", plan)
 		} else {
 			failure = d.checkAccounts(t.Context(), tx, "expected", plan)
 		}
+
 		require.ErrorIs(t, failure, xerrors.ErrAPIDBFailed)
 		require.Equal(t, stage, InitFailureStage(failure))
 		require.Equal(t, 1, tx.rollbacks)
