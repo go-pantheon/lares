@@ -18,9 +18,10 @@ import (
 )
 
 func NewGRPCServer(c *conf.Server, logger *slog.Logger,
-	v1Admin *v1.AccountAdmin,
+	v1Admin *v1.AccountAdmin, admission *Admission,
 ) *kgrpc.Server {
 	var opts = []kgrpc.ServerOption{
+		kgrpc.UnaryInterceptor(admission.unary),
 		kgrpc.Middleware(
 			middleware.Chain(
 				recovery.Recovery(recovery.WithLogger(logger)),
@@ -45,6 +46,7 @@ func NewGRPCServer(c *conf.Server, logger *slog.Logger,
 	}
 
 	opts = append(opts, kgrpc.Options(
+		grpc.StatsHandler(admission),
 		grpc.InitialConnWindowSize(1<<30),
 		grpc.InitialWindowSize(1<<30),
 		grpc.MaxConcurrentStreams(math.MaxInt32),

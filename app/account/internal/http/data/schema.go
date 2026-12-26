@@ -8,7 +8,10 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
+	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/xid"
+	"github.com/go-pantheon/lares/app/account/internal/conf"
+	"github.com/jackc/pgx/v5"
 )
 
 // Only the original QA accounts may occupy 1..1000. Never seed or renumber them.
@@ -22,7 +25,7 @@ func accountZone(zone uint32) (uint8, error) {
 	return uint8(zone), nil
 }
 
-func accountInitPolicy(row interface{ Scan(...any) error }, database, flag string) (bool, error) {
+func accountInitPolicy(row interface{ Scan(...any) error }, database, mode string) (bool, error) {
 	var (
 		actual                string
 		target, exists, empty bool
@@ -32,15 +35,14 @@ func accountInitPolicy(row interface{ Scan(...any) error }, database, flag strin
 		return false, xerrors.APIDBFailed("accounts database or schema mismatch")
 	}
 
-	if exists {
+	switch {
+	case mode == "verify" && exists:
 		return false, nil
-	}
-
-	if flag != "1" || !empty {
+	case mode == "init" && !exists && empty:
+		return true, nil
+	default:
 		return false, xerrors.APIDBFailed("accounts missing or initialization not permitted")
 	}
-
-	return true, nil
 }
 
 // PostgreSQL may deparse the bigint limit with a cast and quotes. Newer
@@ -95,13 +97,60 @@ func validAccountSequence(high, last int64, called bool) bool {
 	return last >= firstAccountID && last > high && last <= xid.MaxGameID
 }
 
-func (d *accountData) ensureAccounts(ctx context.Context, database, flag string) error {
+// InitAccounts is the one-shot Job entry. It has no Redis, registry or business dependencies.
+func InitAccounts(ctx context.Context, cfg *conf.Data, labelZone uint32) error {
+	zone, err := accountZone(labelZone)
+	if err != nil {
+		return err
+	}
+
+	config := cfg.GetPostgresql()
+	if strings.TrimSpace(config.GetDatabase()) == "" || config.GetSource() == "" {
+		return xerrors.APIDBFailed("accounts database configuration required")
+	}
+
+	db, closeDB, err := pg.NewDBSimple(config.Source, config.Database)
+	if err != nil {
+		return xerrors.APIDBFailed("accounts database connection failed")
+	}
+	defer closeDB()
+
+	d := accountData{db: db, zone: zone}
+
+	return d.ensureAccounts(ctx, config.Database, "init")
+}
+
+type schemaPlan struct {
+	mode, role, begin string
+}
+
+func accountTransaction(mode string) (schemaPlan, error) {
+	switch mode {
+	case "init":
+		// Take the lock before the empty check in a fresh READ COMMITTED snapshot.
+		return schemaPlan{mode, "pantheon_init", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE; " +
+			"SELECT pg_advisory_xact_lock(hashtext('lares'), hashtext('public.accounts'))"}, nil
+	case "verify":
+		return schemaPlan{mode, "pantheon", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"}, nil
+	default:
+		return schemaPlan{}, xerrors.APIDBFailed("invalid accounts schema mode")
+	}
+}
+
+func (d *accountData) ensureAccounts(ctx context.Context, database, mode string) error {
 	if strings.TrimSpace(database) == "" {
 		return xerrors.APIDBFailed("accounts database is required")
 	}
 
+	plan, err := accountTransaction(mode)
+	if err != nil {
+		return err
+	}
+
 	pool := d.db.GetPool()
-	if pool.Config().ConnConfig.Database != database {
+	config := pool.Config().ConnConfig
+
+	if config.Database != database || config.User != plan.role {
 		return xerrors.APIDBFailed("accounts database configuration mismatch")
 	}
 
@@ -110,6 +159,10 @@ func (d *accountData) ensureAccounts(ctx context.Context, database, flag string)
 		return xerrors.APIDBFailed("accounts initialization transaction failed")
 	}
 
+	return d.checkAccounts(ctx, tx, database, plan)
+}
+
+func (d *accountData) checkAccounts(ctx context.Context, tx pgx.Tx, database string, plan schemaPlan) error {
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -117,15 +170,11 @@ func (d *accountData) ensureAccounts(ctx context.Context, database, flag string)
 		_ = tx.Rollback(cleanup)
 	}()
 
-	// The next statement must see a concurrent initializer's committed schema.
-	const lock = `SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
-		SELECT pg_advisory_xact_lock(hashtext('lares'), hashtext('public.accounts'))`
-
-	if _, err := tx.Exec(ctx, lock); err != nil {
-		return xerrors.APIDBFailed("accounts initialization lock failed")
+	if _, err := tx.Exec(ctx, plan.begin); err != nil {
+		return xerrors.APIDBFailed("accounts transaction setup failed")
 	}
 
-	create, err := accountInitPolicy(tx.QueryRow(ctx, accountTarget), database, flag)
+	create, err := accountInitPolicy(tx.QueryRow(ctx, accountTarget, plan.role), database, plan.mode)
 	if err != nil {
 		return err
 	}
@@ -134,11 +183,12 @@ func (d *accountData) ensureAccounts(ctx context.Context, database, flag string)
 		if _, err := tx.Exec(ctx, accountDDL(d.zone)); err != nil {
 			return xerrors.APIDBFailed("accounts creation failed")
 		}
-	}
+	} else {
+		var permitted bool
 
-	// Keep the table high-water mark stable while reading the sequence without advancing it.
-	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY public.accounts IN SHARE MODE"); err != nil {
-		return xerrors.APIDBFailed("accounts validation lock failed")
+		if err := tx.QueryRow(ctx, accountPrivileges).Scan(&permitted); err != nil || !permitted {
+			return xerrors.APIDBFailed("incompatible accounts runtime permissions")
+		}
 	}
 
 	var (
@@ -185,12 +235,33 @@ func (d *accountData) ensureAccounts(ctx context.Context, database, flag string)
 
 const accountTarget = `
 SELECT current_database()::text, current_schema() = 'public'
+       AND current_user::text = $1 AND session_user = current_user
+       AND NOT pg_is_in_recovery()
+       AND has_schema_privilege('public', 'USAGE')
+       AND has_schema_privilege('public', 'CREATE') = ($1 = 'pantheon_init')
        AND to_regclass('accounts') IS NOT DISTINCT FROM to_regclass('public.accounts'),
        to_regclass('public.accounts') IS NOT NULL,
        NOT EXISTS (
            SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
            WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
        )`
+
+const accountPrivileges = `
+SELECT NOT has_database_privilege(current_database(), 'CREATE,TEMP')
+   AND NOT EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege(oid, 'CREATE'))
+   AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = current_user::regrole)
+   AND NOT EXISTS (SELECT FROM pg_roles WHERE pg_has_role(oid, 'MEMBER')
+                   AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
+                        OR rolname = 'pantheon_init'))
+   AND NOT EXISTS (SELECT FROM pg_class WHERE oid IN ('public.accounts'::regclass,
+                   'public.accounts_account_id_seq'::regclass) AND pg_has_role(relowner, 'MEMBER'))
+   AND has_table_privilege('public.accounts', 'SELECT')
+   AND has_table_privilege('public.accounts', 'INSERT')
+   AND NOT has_table_privilege('public.accounts', 'DELETE,TRUNCATE,TRIGGER,REFERENCES')
+   AND NOT has_sequence_privilege('public.accounts_account_id_seq', 'UPDATE')
+   AND has_column_privilege('public.accounts', 'password', 'UPDATE')
+   AND has_column_privilege('public.accounts', 'updated_at', 'UPDATE')
+   AND has_sequence_privilege('public.accounts_account_id_seq', 'SELECT')`
 
 func accountDDL(zone uint8) string {
 	return fmt.Sprintf(`
@@ -215,7 +286,9 @@ CREATE TABLE public.accounts (
 CREATE UNIQUE INDEX accounts_username_uidx ON public.accounts (username) WHERE username <> '';
 CREATE UNIQUE INDEX accounts_apple_uidx ON public.accounts (apple) WHERE apple <> '';
 CREATE UNIQUE INDEX accounts_google_uidx ON public.accounts (google) WHERE google <> '';
-CREATE UNIQUE INDEX accounts_facebook_uidx ON public.accounts (facebook) WHERE facebook <> '';`, firstAccountID, xid.MaxGameID, zone)
+CREATE UNIQUE INDEX accounts_facebook_uidx ON public.accounts (facebook) WHERE facebook <> '';
+GRANT SELECT, INSERT, UPDATE (password, updated_at) ON public.accounts TO pantheon;
+GRANT SELECT ON SEQUENCE public.accounts_account_id_seq TO pantheon;`, firstAccountID, xid.MaxGameID, zone)
 }
 
 // Verify definitions, not object names. A valid, immediate unique index on each

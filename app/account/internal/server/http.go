@@ -23,7 +23,7 @@ import (
 
 func NewHTTPServer(label *conf.Label, c *conf.Server, logger *slog.Logger,
 	v1Iface *ifacev1.AccountInterface,
-	v1Admin *adv1.AccountAdmin,
+	v1Admin *adv1.AccountAdmin, admission *Admission,
 ) *http.Server {
 	if logger == nil {
 		logger = slog.Default()
@@ -33,6 +33,7 @@ func NewHTTPServer(label *conf.Label, c *conf.Server, logger *slog.Logger,
 
 	var opts = []http.ServerOption{
 		protohttp.JSON,
+		http.Filter(admission.filter),
 		http.ErrorEncoder(func(w http.ResponseWriter, r *http.Request, err error) {
 			// Binding happens before the account service can sanitize errors.
 			if kerrors.Reason(err) == "CODEC" {
@@ -63,6 +64,8 @@ func NewHTTPServer(label *conf.Label, c *conf.Server, logger *slog.Logger,
 	}
 
 	s := http.NewServer(opts...)
+	s.ConnState = admission.connState
+	admission.stopKeepAlive = func() { s.SetKeepAlivesEnabled(false) }
 
 	interfacev1.RegisterAccountInterfaceHTTPServer(s, v1Iface)
 

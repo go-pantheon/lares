@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
-	"os"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -40,7 +39,7 @@ func NewAccountData(store *data.Data, _ *slog.Logger) (domain.AccountRepo, error
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if err := d.ensureAccounts(ctx, store.Database, os.Getenv("LARES_INIT_ACCOUNTS")); err != nil {
+	if err := d.ensureAccounts(ctx, store.Database, "verify"); err != nil {
 		return nil, err
 	}
 

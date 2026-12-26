@@ -60,15 +60,23 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	bizAccountRepo := data3.NewAccountData(dataData, logger)
 	bizAccountUseCase := biz2.NewAccountUseCase(bizAccountRepo, logger)
 	accountAdmin := v1_2.NewAccountAdmin(logger, bizAccountUseCase)
-	httpServer := server.NewHTTPServer(label, confServer, logger, accountInterface, accountAdmin)
-	grpcServer := server.NewGRPCServer(confServer, logger, accountAdmin)
-	registrar, err := server.NewRegistrar(registry)
+	admission := server.NewAdmission()
+	httpServer := server.NewHTTPServer(label, confServer, logger, accountInterface, accountAdmin, admission)
+	grpcServer := server.NewGRPCServer(confServer, logger, accountAdmin, admission)
+	registrar, cleanup2, err := server.NewRegistrar(registry, dataData, admission)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(httpServer, grpcServer, healthServer, label, registrar, logger)
+	app, cleanup3, err := newApp(httpServer, grpcServer, healthServer, label, registrar, logger, admission)
+	if err != nil {
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup3()
+		cleanup2()
 		cleanup()
 	}, nil
 }

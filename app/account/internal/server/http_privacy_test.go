@@ -51,7 +51,10 @@ func TestAccountHTTPPrivacy(t *testing.T) {
 	uc, err := biz.NewAccountUseCase(logger, domain.NewAccountDomain(logger, repo), domain.NewUsernameDomain(logger, repo), nil, nil, nil)
 	require.NoError(t, err)
 
-	srv := NewHTTPServer(&conf.Label{Profile: "dev"}, &conf.Server{Http: &conf.Server_HTTP{}}, logger, ifacev1.NewAccountInterface(logger, uc), nil)
+	admission := NewAdmission()
+	admission.refresh(time.Now(), true)
+
+	srv := NewHTTPServer(&conf.Label{Profile: "dev"}, &conf.Server{Http: &conf.Server_HTTP{}}, logger, ifacev1.NewAccountInterface(logger, uc), nil, admission)
 
 	uid, err := xid.BuildUID(1001, uint8(profile.Zone()))
 	require.NoError(t, err)
