@@ -13,15 +13,26 @@ func (r *registrar) sameEndpoint() bool {
 	return len(endpoints) == 1 && endpoints[0] == r.endpoint
 }
 
-func (r *registrar) ownsLease(ctx context.Context) bool {
+func (r *registrar) ownsLease(ctx context.Context, requireEmpty bool) bool {
 	if r.cluster == 0 || r.lease == 0 || !r.sameEndpoint() {
 		return false
 	}
 
-	ttl, err := r.client.TimeToLive(ctx, r.lease)
+	var opts []etcdclient.LeaseOption
+	if requireEmpty {
+		opts = append(opts, etcdclient.WithAttachedKeys())
+	}
+
+	ttl, err := r.client.TimeToLive(ctx, r.lease, opts...)
 
 	return err == nil && ctx.Err() == nil && ttl != nil && ttl.ID == r.lease && ttl.TTL > 0 &&
-		ttl.GetClusterId() == r.cluster && r.sameEndpoint()
+		ttl.GetClusterId() == r.cluster && (!requireEmpty || len(ttl.Keys) == 0) && r.sameEndpoint()
+}
+
+// Subresponses can omit header fields, but cannot contradict the transaction.
+func (r *registrar) consistent(h *pb.ResponseHeader, revision int64) bool {
+	return (h.GetClusterId() == 0 || h.GetClusterId() == r.cluster) &&
+		(h.GetRevision() == 0 || h.GetRevision() == revision)
 }
 
 func (r *registrar) retirementTxn() *pb.TxnRequest {
@@ -61,9 +72,7 @@ func (r *registrar) deleted(resp *pb.TxnResponse) bool {
 
 	for _, op := range resp.Responses {
 		d := op.GetResponseDeleteRange()
-		h := d.GetHeader()
-		// etcd fills the cluster ID on the outer header only.
-		if d.GetDeleted() != 1 || h.GetRevision() != rev || (h.GetClusterId() != 0 && h.GetClusterId() != r.cluster) {
+		if d.GetDeleted() != 1 || !r.consistent(d.GetHeader(), rev) {
 			return false
 		}
 	}
@@ -72,7 +81,7 @@ func (r *registrar) deleted(resp *pb.TxnResponse) bool {
 }
 
 func (r *registrar) release(ctx context.Context) bool {
-	if !r.ownsLease(ctx) {
+	if !r.ownsLease(ctx, false) {
 		return false
 	}
 
@@ -84,7 +93,8 @@ func (r *registrar) release(ctx context.Context) bool {
 	defer cancel()
 
 	resp, err := pb.NewKVClient(conn).Txn(remove, r.retirementTxn(), grpc.OnFinish(func(error) { cancel() }))
-	if err != nil || !r.deleted(resp) || !r.ownsLease(ctx) {
+	// Revoke affects every attached key. Stop if the lease is no longer private.
+	if err != nil || !r.deleted(resp) || !r.ownsLease(ctx, true) {
 		return false
 	}
 

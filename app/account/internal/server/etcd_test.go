@@ -90,6 +90,7 @@ type testRegistry struct {
 	items            map[string]*mvccpb.KeyValue
 	readErr, keepErr error
 	readCluster      uint64
+	readHeader       *etcdserverpb.ResponseHeader
 	afterRead        func()
 	revokeErr        error
 	ack              etcdclient.LeaseKeepAliveResponse
@@ -120,7 +121,7 @@ func (tx *testRead) Commit() (*etcdclient.TxnResponse, error) {
 			return nil, errors.New("expected exact registration read")
 		}
 
-		resp := &etcdserverpb.RangeResponse{}
+		resp := &etcdserverpb.RangeResponse{Header: tx.source.readHeader}
 		if item := tx.source.items[string(op.KeyBytes())]; item != nil {
 			resp.Kvs = []*mvccpb.KeyValue{item}
 		}
@@ -256,6 +257,7 @@ func TestRegistrationProof(t *testing.T) {
 	for _, lost := range []string{
 		"missing", "lease", "endpoint", "revision", "slot", "pending lease", "pending creation",
 		"pending revision", "pending version", "pending boot", "lost lease", "wrong ack", "expired", "ack cluster", "read cluster",
+		"inner read cluster", "inner read revision",
 	} {
 		a := NewAdmission()
 		db := true
@@ -324,6 +326,10 @@ func TestRegistrationProof(t *testing.T) {
 			source.ack.ClusterId++
 		case "read cluster":
 			source.readCluster++
+		case "inner read cluster":
+			source.readHeader = &etcdserverpb.ResponseHeader{ClusterId: source.readCluster + 1}
+		case "inner read revision":
+			source.readHeader = &etcdserverpb.ResponseHeader{Revision: 8}
 		}
 
 		check("failed")

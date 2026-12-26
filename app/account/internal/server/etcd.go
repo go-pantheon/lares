@@ -194,9 +194,7 @@ func (r *registrar) registered(tx *etcdclient.TxnResponse, prior int64) bool {
 
 	for _, op := range tx.Responses {
 		put := op.GetResponsePut()
-		cluster := put.GetHeader().GetClusterId()
-
-		if put == nil || (cluster != 0 && cluster != r.cluster) {
+		if put == nil || !r.consistent(put.GetHeader(), tx.Header.GetRevision()) {
 			return false
 		}
 	}
@@ -256,7 +254,7 @@ func (r *registrar) check(ctx context.Context) bool {
 		row := resp.Responses[i].GetResponseRange()
 		items := row.GetKvs()
 
-		if id := row.GetHeader().GetClusterId(); id != 0 && id != r.cluster {
+		if !r.consistent(row.GetHeader(), resp.Header.GetRevision()) {
 			r.admission.fail(errRegistration)
 			return false
 		}

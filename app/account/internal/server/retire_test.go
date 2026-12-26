@@ -113,6 +113,17 @@ func (s *registryRPC) LeaseTimeToLive(_ context.Context, req *pb.LeaseTimeToLive
 
 	if s.ttl == 2 {
 		resp.Header.Revision = 8
+
+		if !req.Keys {
+			return nil, status.Error(codes.InvalidArgument, "attached keys not requested")
+		}
+
+		for key, item := range s.items {
+			if item.Lease == req.ID {
+				resp.Keys = append(resp.Keys, []byte(key))
+			}
+		}
+
 		if s.fault == "switched before revoke" {
 			resp.Header.ClusterId++
 		}
@@ -121,6 +132,9 @@ func (s *registryRPC) LeaseTimeToLive(_ context.Context, req *pb.LeaseTimeToLive
 	}
 
 	switch s.fault {
+	case "shared lease":
+		key := "/pantheon-local/slots/other"
+		s.items[key] = &mvccpb.KeyValue{Key: []byte(key), Lease: req.ID, Value: []byte("another-generation")}
 	case "ttl cluster":
 		resp.Header.ClusterId++
 	case "lease lost":
@@ -216,8 +230,15 @@ func (s *registryRPC) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnRespo
 			out.Responses = append(out.Responses, &pb.ResponseOp{Response: &pb.ResponseOp_ResponsePut{ResponsePut: &pb.PutResponse{Header: &pb.ResponseHeader{Revision: 7}}}})
 		}
 
-		if s.fault == "register cluster" {
+		switch s.fault {
+		case "register cluster":
 			out.Header.ClusterId++
+		case "put cluster":
+			out.Responses[0].GetResponsePut().Header.ClusterId = out.Header.ClusterId + 1
+		case "put revision":
+			out.Responses[1].GetResponsePut().Header.Revision++
+		case "omitted headers":
+			out.Responses[2].GetResponsePut().Header = nil
 		}
 
 		if s.fault == "register lost reply" {
@@ -312,6 +333,10 @@ func (s *registryRPC) remove(ctx context.Context, req *pb.TxnRequest) (*pb.TxnRe
 		out.Header.Revision = 7
 	case "delete revision":
 		out.Responses[0].GetResponseDeleteRange().Header.Revision--
+	case "delete cluster":
+		out.Responses[1].GetResponseDeleteRange().Header.ClusterId = out.Header.ClusterId + 1
+	case "omitted headers":
+		out.Responses[1].GetResponseDeleteRange().Header = nil
 	case "short reply":
 		out.Responses = out.Responses[:1]
 	case "short delete":
@@ -341,6 +366,9 @@ func TestRetirementRPC(t *testing.T) {
 		released           bool
 	}{
 		{"normal", 2, 1, 1, 1, true},
+		{"omitted headers", 2, 1, 1, 1, true},
+		{"shared lease", 2, 1, 0, 2, false},
+		{"delete cluster", 1, 1, 0, 1, false},
 		{"slot rewrite", 1, 1, 0, 3, false},
 		{"missing slot", 1, 1, 0, 2, false},
 		{"wrong generation", 1, 1, 0, 3, false},
@@ -392,7 +420,7 @@ func TestRetirementRPC(t *testing.T) {
 			for range cap(results) {
 				select {
 				case err := <-results:
-					if tc.fault == "normal" {
+					if tc.fault == "normal" || tc.fault == "omitted headers" {
 						require.NoError(t, err)
 					} else {
 						require.ErrorIs(t, err, errRegistration)
@@ -430,7 +458,7 @@ func TestRetirementRPC(t *testing.T) {
 func TestRegistrationUnknownNeverRetires(t *testing.T) {
 	t.Parallel()
 
-	for _, fault := range []string{"grant cluster", "register cluster", "register occupied", "register lost reply"} {
+	for _, fault := range []string{"grant cluster", "register cluster", "put cluster", "put revision", "register occupied", "register lost reply"} {
 		r, instance, s := liveRegistrar(t, fault)
 		require.ErrorIs(t, r.Register(t.Context(), instance), errRegistration)
 		require.ErrorIs(t, r.Register(t.Context(), instance), errRegistration)
