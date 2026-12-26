@@ -6,7 +6,24 @@ import (
 	"testing"
 
 	"github.com/go-pantheon/fabrica-util/xid"
+	"github.com/go-pantheon/lares/app/account/internal/conf"
+	store "github.com/go-pantheon/lares/app/account/internal/data"
 )
+
+func TestAccountDatabaseRequired(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"", "   "} {
+		cfg := &conf.Data{Postgresql: &conf.Data_Postgresql{Database: name}}
+		if _, _, err := store.NewData(cfg); err == nil {
+			t.Fatal("missing database must fail before opening any clients")
+		}
+	}
+
+	if _, err := NewAccountData(&store.Data{}, nil); err == nil {
+		t.Fatal("missing database accepted at account startup")
+	}
+}
 
 func TestAccountSchemaPolicy(t *testing.T) {
 	t.Parallel()
@@ -23,7 +40,9 @@ func TestAccountSchemaPolicy(t *testing.T) {
 		{"true", false, true, false, true},
 		{" 1", false, true, false, true},
 	} {
-		create, err := accountInitPolicy(tc.flag, tc.exists, tc.empty)
+		target := accountRow{values: []any{"expected", true, tc.exists, tc.empty}}
+
+		create, err := accountInitPolicy(target, "expected", tc.flag)
 		if create != tc.create || (err != nil) != tc.fail {
 			t.Errorf("unexpected initialization decision for %+v", tc)
 		}
@@ -35,6 +54,62 @@ func TestAccountSchemaPolicy(t *testing.T) {
 
 	if z, err := accountZone(255); err != nil || z != 255 {
 		t.Fatal("rejected last zone")
+	}
+}
+
+func TestAccountTargetMismatch(t *testing.T) {
+	t.Parallel()
+
+	for _, row := range []accountRow{
+		{values: []any{"other", true, false, true}},
+		{values: []any{"other", true, true, false}},
+		{values: []any{"EXPECTED", true, false, true}},
+		{values: []any{"expected", false, false, true}},
+		{},
+	} {
+		if create, err := accountInitPolicy(row, "expected", "1"); err == nil || create {
+			t.Fatal("wrong or unconfirmed target permitted initialization")
+		}
+	}
+}
+
+func TestAccountConstraints(t *testing.T) {
+	t.Parallel()
+
+	const zone = "(zone = 7)"
+
+	id := fmt.Sprintf("((account_id > 0) AND (account_id <= %d))", xid.MaxGameID)
+
+	for _, v := range []string{
+		fmt.Sprint(xid.MaxGameID),
+		fmt.Sprintf("%d::bigint", xid.MaxGameID),
+		fmt.Sprintf("'%d'::bigint", xid.MaxGameID),
+	} {
+		expr := fmt.Sprintf("((account_id > 0) AND (account_id <= %s))", v)
+		for _, constraints := range [][]string{{"p", zone, expr}, {expr, "n", zone, "p", "n"}} {
+			if !validAccountConstraints(7, constraints) {
+				t.Fatal("rejected standard constraints")
+			}
+		}
+	}
+
+	for _, constraints := range [][]string{
+		{"p", zone, id, "(channel > 0)"},
+		{"p", zone, id, "f"},
+		{"p", zone, id, "x"},
+		{"p", zone, id, "u"},
+		{"p", zone, id, "invalid"},
+		{"p", zone, id, zone},
+		{"p", zone, id, id},
+		{"p", zone, "(channel > 0)"},
+		{"p", "(zone = 8)", id},
+		{"p", zone, "invalid"},
+		{"p", zone},
+		{zone, id},
+	} {
+		if validAccountConstraints(7, constraints) {
+			t.Errorf("accepted incompatible constraints %v", constraints)
+		}
 	}
 }
 

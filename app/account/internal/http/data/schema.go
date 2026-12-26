@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
@@ -20,7 +21,16 @@ func accountZone(zone uint32) (uint8, error) {
 	return uint8(zone), nil
 }
 
-func accountInitPolicy(flag string, exists, empty bool) (bool, error) {
+func accountInitPolicy(row interface{ Scan(...any) error }, database, flag string) (bool, error) {
+	var (
+		actual                string
+		target, exists, empty bool
+	)
+
+	if err := row.Scan(&actual, &target, &exists, &empty); err != nil || actual != database || !target {
+		return false, xerrors.APIDBFailed("accounts database or schema mismatch")
+	}
+
 	if exists {
 		return false, nil
 	}
@@ -32,6 +42,34 @@ func accountInitPolicy(flag string, exists, empty bool) (bool, error) {
 	return true, nil
 }
 
+// PostgreSQL may deparse the bigint limit with a cast and quotes. Newer
+// versions also report NOT NULL constraints, verified via attnotnull.
+func validAccountConstraints(zone uint8, constraints []string) bool {
+	zoneCheck := fmt.Sprintf("(zone = %d)", zone)
+	idCheck := fmt.Sprintf("((account_id > 0) AND (account_id <= %d))", xid.MaxGameID)
+	idCast := fmt.Sprintf("((account_id > 0) AND (account_id <= %d::bigint))", xid.MaxGameID)
+	idQuoted := fmt.Sprintf("((account_id > 0) AND (account_id <= '%d'::bigint))", xid.MaxGameID)
+
+	var primary, zones, ids int
+
+	for _, constraint := range constraints {
+		switch constraint {
+		case "p":
+			primary++
+		case "n":
+			continue
+		case zoneCheck:
+			zones++
+		case idCheck, idCast, idQuoted:
+			ids++
+		default:
+			return false
+		}
+	}
+
+	return primary == 1 && zones == 1 && ids == 1
+}
+
 func validAccountSequence(high, last int64, called bool) bool {
 	if called {
 		last++
@@ -40,9 +78,15 @@ func validAccountSequence(high, last int64, called bool) bool {
 	return last >= firstAccountID && last > high && last <= xid.MaxGameID
 }
 
-func (d *accountData) ensureAccounts(ctx context.Context, flag string) error {
+func (d *accountData) ensureAccounts(ctx context.Context, database, flag string) error {
+	if strings.TrimSpace(database) == "" {
+		return xerrors.APIDBFailed("accounts database is required")
+	}
+
 	pool := d.db.GetPool()
-	database := pool.Config().ConnConfig.Database
+	if pool.Config().ConnConfig.Database != database {
+		return xerrors.APIDBFailed("accounts database configuration mismatch")
+	}
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -64,13 +108,7 @@ func (d *accountData) ensureAccounts(ctx context.Context, flag string) error {
 		return xerrors.APIDBFailed("accounts initialization lock failed")
 	}
 
-	var target, exists, empty bool
-
-	if err := tx.QueryRow(ctx, accountTarget, database).Scan(&target, &exists, &empty); err != nil || !target {
-		return xerrors.APIDBFailed("accounts database or schema mismatch")
-	}
-
-	create, err := accountInitPolicy(flag, exists, empty)
+	create, err := accountInitPolicy(tx.QueryRow(ctx, accountTarget), database, flag)
 	if err != nil {
 		return err
 	}
@@ -86,17 +124,20 @@ func (d *accountData) ensureAccounts(ctx context.Context, flag string) error {
 		return xerrors.APIDBFailed("accounts validation lock failed")
 	}
 
-	var columns, constraints, indexes, sequence bool
+	var (
+		columns, table, indexes, sequence bool
+		constraints                       []string
+	)
 
-	if err := tx.QueryRow(ctx, accountSchema, d.zone, xid.MaxGameID, firstAccountID).
-		Scan(&columns, &constraints, &indexes, &sequence); err != nil {
+	if err := tx.QueryRow(ctx, accountSchema, xid.MaxGameID, firstAccountID).
+		Scan(&columns, &table, &constraints, &indexes, &sequence); err != nil {
 		return xerrors.APIDBFailed("accounts schema inspection failed")
 	}
 
 	switch {
 	case !columns:
 		return xerrors.APIDBFailed("incompatible accounts columns")
-	case !constraints:
+	case !table || !validAccountConstraints(d.zone, constraints):
 		return xerrors.APIDBFailed("incompatible accounts constraints")
 	case !indexes:
 		return xerrors.APIDBFailed("incompatible accounts identity indexes")
@@ -126,7 +167,7 @@ func (d *accountData) ensureAccounts(ctx context.Context, flag string) error {
 }
 
 const accountTarget = `
-SELECT current_database()::text = $1 AND $1 <> '' AND current_schema() = 'public'
+SELECT current_database()::text, current_schema() = 'public'
        AND to_regclass('accounts') IS NOT DISTINCT FROM to_regclass('public.accounts'),
        to_regclass('public.accounts') IS NOT NULL,
        NOT EXISTS (
@@ -168,10 +209,6 @@ WITH columns AS (
            a.atttypmod, a.attcollation, pg_get_expr(d.adbin, d.adrelid) AS def
     FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
     WHERE a.attrelid = 'public.accounts'::regclass AND a.attnum > 0 AND NOT a.attisdropped
-), checks AS (
-    SELECT pg_get_expr(conbin, conrelid) AS expr
-    FROM pg_constraint
-    WHERE conrelid = 'public.accounts'::regclass AND contype = 'c' AND convalidated
 ), keys AS (
     SELECT a.attname, i.indisprimary, pg_get_expr(i.indpred, i.indrelid) AS predicate,
            i.indisvalid AND i.indisready AND i.indimmediate AND i.indnatts = 1
@@ -194,13 +231,12 @@ SELECT
             ELSE false END)) = 15 FROM columns),
     EXISTS (SELECT FROM pg_class WHERE oid = 'public.accounts'::regclass
             AND relkind = 'r' AND relpersistence = 'p' AND NOT relrowsecurity AND NOT relhassubclass AND NOT relhasrules)
-    AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'public.accounts'::regclass AND NOT tgisinternal)
-    AND EXISTS (SELECT FROM checks WHERE expr = format('(zone = %s)', $1::integer))
-    AND EXISTS (SELECT FROM checks WHERE expr IN (
-        format('((account_id > 0) AND (account_id <= %s))', $2::bigint),
-        format('((account_id > 0) AND (account_id <= %s::bigint))', $2::bigint),
-        format('((account_id > 0) AND (account_id <= %L::bigint))', $2::bigint)
-    )),
+    AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'public.accounts'::regclass AND NOT tgisinternal),
+    ARRAY(SELECT CASE
+        WHEN NOT c.convalidated OR to_jsonb(c)->>'conenforced' = 'false' THEN 'invalid'
+        WHEN c.contype = 'c' THEN pg_get_expr(c.conbin, c.conrelid)
+        ELSE c.contype::text END
+        FROM pg_constraint c WHERE c.conrelid = 'public.accounts'::regclass),
     (SELECT count(*) = 5
         AND count(*) FILTER (WHERE usable AND indisprimary AND attname = 'account_id' AND predicate IS NULL) = 1
         AND count(DISTINCT attname) FILTER (WHERE usable AND NOT indisprimary
@@ -209,7 +245,7 @@ SELECT
     EXISTS (SELECT FROM pg_sequence
             WHERE seqrelid = pg_get_serial_sequence('public.accounts','account_id')::regclass
             AND seqrelid = 'public.accounts_account_id_seq'::regclass
-            AND seqtypid = 'bigint'::regtype AND seqstart = $3::bigint AND seqmax = $2
+            AND seqtypid = 'bigint'::regtype AND seqstart = $2::bigint AND seqmax = $1::bigint
             AND seqincrement = 1 AND seqcache = 1 AND NOT seqcycle)`
 
 const accountRows = `

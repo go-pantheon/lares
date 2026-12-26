@@ -40,7 +40,7 @@ func NewAccountData(store *data.Data, _ *slog.Logger) (domain.AccountRepo, error
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if err := d.ensureAccounts(ctx, os.Getenv("LARES_INIT_ACCOUNTS")); err != nil {
+	if err := d.ensureAccounts(ctx, store.Database, os.Getenv("LARES_INIT_ACCOUNTS")); err != nil {
 		return nil, err
 	}
 

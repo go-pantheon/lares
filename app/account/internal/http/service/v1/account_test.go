@@ -45,10 +45,53 @@ func sessionService(t *testing.T, repo *sessionRepo) (*AccountInterface, *aes.Ci
 	require.NoError(t, err)
 
 	logger := slog.Default()
-	ac, err := biz.NewAccountUseCase(logger, domain.NewAccountDomain(logger, repo), nil, nil, nil, nil)
+	ac, err := biz.NewAccountUseCase(logger, domain.NewAccountDomain(logger, repo), domain.NewUsernameDomain(logger, repo), nil, nil, nil)
 	require.NoError(t, err)
 
 	return NewAccountInterface(logger, ac), cipher
+}
+
+func (r *sessionRepo) GetByUsername(_ context.Context, name string) (*domain.Account, error) {
+	if r.account == nil || r.account.Username != name {
+		return nil, xerrors.ErrDBRecordNotFound
+	}
+
+	return r.account, nil
+}
+
+func (r *sessionRepo) Create(_ context.Context, account *domain.Account) (*domain.Account, error) {
+	zone := uint8(profile.Zone())
+
+	uid, err := xid.BuildUID(1001, zone)
+	if err != nil {
+		return nil, err
+	}
+
+	account.Id, account.Zone = uid, zone
+	r.account = account
+
+	return account, nil
+}
+
+func TestUsernameRegistrationFlag(t *testing.T) {
+	t.Parallel()
+
+	svc, _ := sessionService(t, new(sessionRepo))
+	req := &api.UsernameRegisterRequest{Username: "synthetic", Password: strings.Repeat("x", 10)}
+
+	registered, err := svc.UsernameRegister(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, registered.GetInfo().GetRegister())
+	require.NotEmpty(t, registered.GetInfo().GetAccountId())
+
+	duplicate, err := svc.UsernameRegister(t.Context(), req)
+	require.ErrorIs(t, err, xerrors.ErrAPIAuthFailed)
+	require.True(t, duplicate == nil)
+
+	login, err := svc.UsernameLogin(t.Context(), &api.UsernameLoginRequest{Username: req.Username, Password: req.Password})
+	require.NoError(t, err)
+	require.False(t, login.GetInfo().GetRegister())
+	require.Equal(t, registered.Info.AccountId, login.GetInfo().GetAccountId())
 }
 
 func TestAccountSessionExchange(t *testing.T) {

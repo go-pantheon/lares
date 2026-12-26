@@ -35,7 +35,7 @@ func (s *AccountInterface) UsernameRegister(ctx context.Context, req *v1.Usernam
 		return nil, accountError(err)
 	}
 
-	info, err := s.genLoginInfo(ctx, account, false, "", color)
+	info, err := s.genLoginInfo(ctx, account, true, "", color)
 	if err != nil {
 		return nil, err
 	}

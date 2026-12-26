@@ -2,6 +2,8 @@ package data
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"github.com/go-pantheon/fabrica-kit/trace/tracepg"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
@@ -11,15 +13,18 @@ import (
 )
 
 type Data struct {
-	Pdb *pg.DB
-	Rdb goredis.UniversalClient
+	Database string
+	Pdb      *pg.DB
+	Rdb      goredis.UniversalClient
 }
 
 func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
-	var (
-		pdb *pg.DB
-		rdb goredis.UniversalClient
-	)
+	database := c.GetPostgresql().GetDatabase()
+	if strings.TrimSpace(database) == "" {
+		return nil, nil, errors.New("postgresql database is required")
+	}
+
+	var rdb goredis.UniversalClient
 
 	if c.Redis.Cluster {
 		rdb, cleanup, err = redis.NewCluster(&goredis.ClusterOptions{
@@ -45,15 +50,16 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 
 	pdb, cleanupPg, err := tracepg.NewDB(context.Background(), tracepg.DefaultPostgreSQLConfig(pg.Config{
 		DSN:    c.Postgresql.Source,
-		DBName: c.Postgresql.Database,
+		DBName: database,
 	}))
 	if err != nil {
 		return nil, nil, err
 	}
 
 	d = &Data{
-		Pdb: pdb,
-		Rdb: rdb,
+		Database: database,
+		Pdb:      pdb,
+		Rdb:      rdb,
 	}
 
 	combinedCleanup := func() {
