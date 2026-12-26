@@ -113,6 +113,31 @@ func TestAccountConstraints(t *testing.T) {
 	}
 }
 
+func TestAccountIndexes(t *testing.T) {
+	t.Parallel()
+
+	standard := []string{"identity google", "identity apple", "primary account_id", "identity facebook", "identity username"}
+	if !validAccountIndexes(standard) {
+		t.Fatal("standard indexes rejected")
+	}
+
+	for _, extra := range []string{"invalid", "identity state", "identity apple", "primary account_id"} {
+		if validAccountIndexes(append([]string{extra}, standard...)) {
+			t.Errorf("accepted extra index %q", extra)
+		}
+	}
+
+	for _, replacement := range []string{"invalid", "identity google", "identity account_id", "primary username"} {
+		if validAccountIndexes([]string{"primary account_id", replacement, "identity apple", "identity google", "identity facebook"}) {
+			t.Errorf("accepted replacement for username index %q", replacement)
+		}
+	}
+
+	if validAccountIndexes(standard[:4]) {
+		t.Fatal("accepted incomplete index set")
+	}
+}
+
 func TestAccountSequence(t *testing.T) {
 	t.Parallel()
 

@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,6 +71,22 @@ func validAccountConstraints(zone uint8, constraints []string) bool {
 	return primary == 1 && zones == 1 && ids == 1
 }
 
+// The catalog returns one entry per index, including unusable and non-unique ones.
+func validAccountIndexes(indexes []string) bool {
+	want := []string{"primary account_id", "identity username", "identity apple", "identity google", "identity facebook"}
+	if len(indexes) != len(want) {
+		return false
+	}
+
+	for _, key := range want {
+		if !slices.Contains(indexes, key) {
+			return false
+		}
+	}
+
+	return true
+}
+
 func validAccountSequence(high, last int64, called bool) bool {
 	if called {
 		last++
@@ -125,8 +142,8 @@ func (d *accountData) ensureAccounts(ctx context.Context, database, flag string)
 	}
 
 	var (
-		columns, table, indexes, sequence bool
-		constraints                       []string
+		columns, table, sequence bool
+		constraints, indexes     []string
 	)
 
 	if err := tx.QueryRow(ctx, accountSchema, xid.MaxGameID, firstAccountID).
@@ -139,7 +156,7 @@ func (d *accountData) ensureAccounts(ctx context.Context, database, flag string)
 		return xerrors.APIDBFailed("incompatible accounts columns")
 	case !table || !validAccountConstraints(d.zone, constraints):
 		return xerrors.APIDBFailed("incompatible accounts constraints")
-	case !indexes:
+	case !validAccountIndexes(indexes):
 		return xerrors.APIDBFailed("incompatible accounts identity indexes")
 	case !sequence:
 		return xerrors.APIDBFailed("incompatible accounts sequence")
@@ -211,12 +228,13 @@ WITH columns AS (
     WHERE a.attrelid = 'public.accounts'::regclass AND a.attnum > 0 AND NOT a.attisdropped
 ), keys AS (
     SELECT a.attname, i.indisprimary, pg_get_expr(i.indpred, i.indrelid) AS predicate,
-           i.indisvalid AND i.indisready AND i.indimmediate AND i.indnatts = 1
+           i.indisunique AND i.indexprs IS NULL AND i.indislive
+           AND i.indisvalid AND i.indisready AND i.indimmediate AND i.indnatts = 1
            AND i.indcollation[0] = a.attcollation AND op.opcdefault AS usable
     FROM pg_index i
     LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
     LEFT JOIN pg_opclass op ON op.oid = i.indclass[0]
-    WHERE i.indrelid = 'public.accounts'::regclass AND i.indisunique
+    WHERE i.indrelid = 'public.accounts'::regclass
 )
 SELECT
     (SELECT count(*) = 15 AND count(*) FILTER (WHERE
@@ -237,11 +255,12 @@ SELECT
         WHEN c.contype = 'c' THEN pg_get_expr(c.conbin, c.conrelid)
         ELSE c.contype::text END
         FROM pg_constraint c WHERE c.conrelid = 'public.accounts'::regclass),
-    (SELECT count(*) = 5
-        AND count(*) FILTER (WHERE usable AND indisprimary AND attname = 'account_id' AND predicate IS NULL) = 1
-        AND count(DISTINCT attname) FILTER (WHERE usable AND NOT indisprimary
-            AND attname IN ('username','apple','google','facebook')
-            AND predicate = format('(%I <> %L::text)', attname, '')) = 4 FROM keys),
+    ARRAY(SELECT CASE
+        WHEN usable IS NOT TRUE THEN 'invalid'
+        WHEN indisprimary AND predicate IS NULL THEN 'primary ' || attname::text
+        WHEN NOT indisprimary AND predicate = format('(%I <> %L::text)', attname, '')
+            THEN 'identity ' || attname::text
+        ELSE 'invalid' END FROM keys),
     EXISTS (SELECT FROM pg_sequence
             WHERE seqrelid = pg_get_serial_sequence('public.accounts','account_id')::regclass
             AND seqrelid = 'public.accounts_account_id_seq'::regclass
