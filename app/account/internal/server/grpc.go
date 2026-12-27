@@ -24,6 +24,7 @@ func NewGRPCServer(c *conf.Server, logger *slog.Logger,
 		kgrpc.UnaryInterceptor(admission.unary),
 		kgrpc.Middleware(
 			middleware.Chain(
+				admission.recorder().middleware(),
 				recovery.Recovery(recovery.WithLogger(logger)),
 				metadata.Server(),
 				tracing.Server(),

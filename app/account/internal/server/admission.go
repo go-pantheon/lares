@@ -38,10 +38,19 @@ type Admission struct {
 	done          chan struct{}
 	timer         *time.Timer
 	firstErr      error
+	sli           *sliRecorder
 }
 
 func NewAdmission() *Admission {
 	return &Admission{id: rand.Text(), state: "starting", done: make(chan struct{}), connections: make(map[any]struct{})}
+}
+
+func (a *Admission) recorder() *sliRecorder {
+	if a != nil && a.sli != nil {
+		return a.sli
+	}
+
+	return defaultSLIRecorder()
 }
 
 func (a *Admission) ID() string { return a.id }
@@ -206,22 +215,29 @@ func (a *Admission) stopError() error {
 
 func (a *Admission) filter(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		if !a.enter() {
+			a.recorder().observeRejected(opOther, reasonAdmissionClosed, time.Since(start))
 			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusServiceUnavailable)
 
 			return
 		}
+
 		defer a.leave()
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(withSLIStart(r.Context(), start)))
 	})
 }
 
 func (a *Admission) unary(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+	start := time.Now()
 	if !a.enter() {
+		a.recorder().observeRejected(opOther, reasonAdmissionClosed, time.Since(start))
+
 		return nil, status.Error(codes.Unavailable, "account unavailable")
 	}
+
 	defer a.leave()
 
 	return next(ctx, req)

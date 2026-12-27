@@ -37,12 +37,14 @@ func NewHTTPServer(label *conf.Label, c *conf.Server, logger *slog.Logger,
 		http.ErrorEncoder(func(w http.ResponseWriter, r *http.Request, err error) {
 			// Binding happens before the account service can sanitize errors.
 			if kerrors.Reason(err) == "CODEC" {
+				admission.recorder().observeOuterCodec(r.Context())
 				err = kerrors.BadRequest("CODEC", "invalid request")
 			}
 			http.DefaultErrorEncoder(w, r, err)
 		}),
 		http.Middleware(
 			middleware.Chain(
+				admission.recorder().middleware(),
 				recovery.Recovery(recovery.WithLogger(httpLogger)),
 				metadata.Server(),
 				tracing.Server(),
