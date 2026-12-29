@@ -29,7 +29,7 @@ func NewNoticeData(data *data.Data, logger *slog.Logger) (biz.NoticeRepo, error)
 	return r, nil
 }
 
-const selectNotices = "SELECT " + data.NoticeColumns + " FROM notices"
+const selectNotices = "SELECT " + data.NoticeColumns + " FROM public.notices"
 
 func scanNotice(row interface{ Scan(...any) error }) (*biz.Notice, error) {
 	n := &biz.Notice{}
@@ -92,7 +92,7 @@ func (d *noticeData) GetById(ctx context.Context, id int64) (*biz.Notice, error)
 }
 
 func (d *noticeData) UpdateById(ctx context.Context, bo *biz.Notice) error {
-	const query = `UPDATE notices SET title=$2, content=$3, sort=$4, start_time=$5, end_time=$6,
+	const query = `UPDATE public.notices SET title=$2, content=$3, sort=$4, start_time=$5, end_time=$6,
 		updated_at=NOW() WHERE id=$1`
 
 	result, err := d.data.Pdb.ExecContext(ctx, query, bo.Id, bo.Title, bo.Content, bo.Sort, bo.StartTime, bo.EndTime)
@@ -113,7 +113,7 @@ func (d *noticeData) UpdateById(ctx context.Context, bo *biz.Notice) error {
 }
 
 func (d *noticeData) Insert(ctx context.Context, bo *biz.Notice) error {
-	const query = `INSERT INTO notices (title, content, sort, start_time, end_time, created_at, updated_at)
+	const query = `INSERT INTO public.notices (title, content, sort, start_time, end_time, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING id, created_at, updated_at`
 
 	row := d.data.Pdb.QueryRowContext(ctx, query, bo.Title, bo.Content, bo.Sort, bo.StartTime, bo.EndTime)
@@ -125,7 +125,7 @@ func (d *noticeData) Insert(ctx context.Context, bo *biz.Notice) error {
 }
 
 func (d *noticeData) DeleteById(ctx context.Context, id int64) error {
-	sqlStr := "DELETE FROM notices WHERE id=$1"
+	sqlStr := "DELETE FROM public.notices WHERE id=$1"
 
 	result, err := d.data.Pdb.ExecContext(ctx, sqlStr, id)
 	if err != nil {
@@ -145,7 +145,7 @@ func (d *noticeData) DeleteById(ctx context.Context, id int64) error {
 }
 
 func (d *noticeData) Count(ctx context.Context) (count int64, err error) {
-	sqlStr := "SELECT COUNT(*) FROM notices"
+	sqlStr := "SELECT COUNT(*) FROM public.notices"
 
 	row := d.data.Pdb.QueryRowContext(ctx, sqlStr)
 	if err := row.Scan(&count); err != nil {

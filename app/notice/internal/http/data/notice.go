@@ -30,7 +30,7 @@ func NewNoticeData(data *data.Data, logger *slog.Logger) (biz.NoticeRepo, error)
 }
 
 func (d *noticeData) NoticeList(ctx context.Context, now time.Time) ([]*biz.Notice, error) {
-	const query = "SELECT title, content, start_time, end_time FROM notices WHERE start_time <= $1 AND end_time >= $1" + data.NoticeOrder
+	const query = "SELECT title, content, start_time, end_time FROM public.notices WHERE start_time <= $1 AND end_time >= $1" + data.NoticeOrder
 
 	rows, err := d.data.Pdb.QueryContext(ctx, query, now)
 	if err != nil {
