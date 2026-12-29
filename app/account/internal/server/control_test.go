@@ -2,147 +2,70 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net"
-	"os"
-	"path/filepath"
+	"net/http"
 	"testing"
-	"testing/synctest"
 	"time"
 
+	"github.com/go-pantheon/lares/internal/admission"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/stats"
 )
 
-func controlPath(t *testing.T) string {
-	t.Helper()
-
-	base, err := os.MkdirTemp(".", "control-")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(base)) })
-
-	return filepath.Join(base, "control", "ops.sock")
-}
-
-func TestControl(t *testing.T) {
+func TestAccountControlAdapterContract(t *testing.T) {
 	t.Parallel()
-	path := controlPath(t)
-	a := NewAdmission()
-	closeControl, err := listenControl(path, a)
+
+	// server.Status must remain type-identical and wire-compatible with admission.Status.
+	a1 := NewAdmission()
+	a2 := NewAdmission()
+	require.NotEqual(t, a1.ID(), a2.ID())
+	require.Regexp(t, "^[A-Z2-7]{26}$", a1.ID())
+
+	require.Equal(t, admission.Status{ID: a1.ID(), State: "starting"}, a1.Status())
+
+	raw, err := json.Marshal(a1.Status())
 	require.NoError(t, err)
+	require.JSONEq(t, `{"id":"`+a1.ID()+`","state":"starting","inflight":0,"connections":0}`, string(raw))
 
-	defer closeControl()
-
-	for name, mode := range map[string]os.FileMode{filepath.Dir(path): 0700, path: 0600} {
-		info, err := os.Lstat(name)
-		require.NoError(t, err)
-		require.Equal(t, mode, info.Mode().Perm())
-	}
-
-	_, err = listenControl(path, NewAdmission())
+	// Invalid control IDs and canceled contexts must fail closed with generic errors.
+	_, err = Control(t.Context(), "invalid-generation-id")
 	require.Error(t, err)
-	start, err := queryControl(t.Context(), path, "")
-	require.NoError(t, err)
-	require.Equal(t, Status{ID: a.ID(), State: "starting"}, start)
-	a.refresh(time.Now(), true)
 
-	_, err = queryControl(t.Context(), path, NewAdmission().ID())
-	require.Error(t, err)
-	require.Equal(t, "ready", a.Status().State)
-
-	var dial net.Dialer
-	conn, err := dial.DialContext(t.Context(), "unix", path)
-	require.NoError(t, err)
-	_, err = conn.Write([]byte("drain " + a.ID() + "\nstatus\n"))
-	require.NoError(t, err)
-	require.NoError(t, conn.Close())
-	unchanged, err := queryControl(t.Context(), path, "")
-	require.NoError(t, err)
-	require.Equal(t, "ready", unchanged.State)
-	require.True(t, a.enter())
-
-	for range 2 {
-		s, err := queryControl(t.Context(), path, a.ID())
-		require.NoError(t, err)
-		require.Equal(t, Status{ID: a.ID(), State: "draining", Inflight: 1}, s)
-	}
-
-	a.leave()
-
-	s, err := queryControl(t.Context(), path, "")
-	require.NoError(t, err)
-	require.Equal(t, "drained", s.State)
-}
-
-func TestSocketRecovery(t *testing.T) {
-	t.Parallel()
-	path := controlPath(t)
-	dir := filepath.Dir(path)
-	require.NoError(t, os.Mkdir(dir, 0700))
-
-	var lc net.ListenConfig
-	lis, err := lc.Listen(t.Context(), "unix", path)
-	require.NoError(t, err)
-	lis.(*net.UnixListener).SetUnlinkOnClose(false)
-	require.NoError(t, os.Chmod(path, 0600))
-	_, err = listenControl(path, NewAdmission())
-	require.Error(t, err)
-	require.NoError(t, lis.Close())
-
-	closeControl, err := listenControl(path, NewAdmission())
-	require.NoError(t, err)
-
-	defer closeControl()
-
-	ctx, cancel := context.WithCancel(t.Context())
+	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	_, err = queryControl(ctx, path, "")
+	_, err = Control(canceled, "")
 	require.Error(t, err)
-}
 
-func TestUnsafeControlPath(t *testing.T) {
-	t.Parallel()
-	path := controlPath(t)
-	dir := filepath.Dir(path)
-	require.NoError(t, os.Symlink(".", dir))
+	// Drain only accepts the matching generation ID and tracks live HTTP/gRPC connections.
+	a1.Refresh(time.Now(), true)
 
-	_, err := listenControl(path, NewAdmission())
-	require.Error(t, err)
-	require.NoError(t, os.Remove(dir))
-	require.NoError(t, os.Mkdir(dir, 0700))
-	require.NoError(t, os.Chmod(dir, 0600))
+	c1, c2 := net.Pipe()
+	defer func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	}()
 
-	_, err = listenControl(path, NewAdmission())
-	require.Error(t, err)
-	require.NoError(t, os.Remove(dir))
-	require.NoError(t, os.Mkdir(dir, 0700))
-	require.NoError(t, os.Symlink("missing", path))
-	_, err = listenControl(path, NewAdmission())
-	require.Error(t, err)
-	require.NoError(t, os.Remove(path))
-	require.NoError(t, os.WriteFile(path, []byte("regular"), 0600))
-	_, err = listenControl(path, NewAdmission())
-	require.Error(t, err)
-	contents, err := os.ReadFile(filepath.Clean(path))
-	require.NoError(t, err)
-	require.Equal(t, "regular", string(contents))
-}
+	a1.ConnState(c1, http.StateNew)
+	rpcCtx := a1.TagConn(t.Context(), &stats.ConnTagInfo{})
+	a1.HandleConn(rpcCtx, &stats.ConnBegin{})
 
-func TestControlTimeout(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		a := NewAdmission()
-		a.refresh(time.Now(), true)
+	require.Equal(t, Status{ID: a1.ID(), State: "ready", Connections: 2}, a1.Status())
+	require.False(t, a1.Drain(a2.ID()))
+	require.Equal(t, "ready", a1.Status().State)
 
-		local, peer := net.Pipe()
+	var keepAliveDisabled bool
 
-		go a.handleControl(local)
+	a1.SetStopKeepAlive(func() { keepAliveDisabled = true })
+	require.True(t, a1.Drain(a1.ID()))
+	require.True(t, keepAliveDisabled)
+	require.Equal(t, Status{ID: a1.ID(), State: "draining", Connections: 2}, a1.Status())
 
-		_, err := peer.Write([]byte("drain " + a.ID() + "\n"))
-		require.NoError(t, err)
-		// No end of request. A partial command must not start draining.
-		time.Sleep(1500 * time.Millisecond)
-		synctest.Wait()
-		require.NoError(t, peer.Close())
-		require.Equal(t, "ready", a.Status().State)
-	})
+	a1.ConnState(c1, http.StateClosed)
+	require.Equal(t, Status{ID: a1.ID(), State: "draining", Connections: 1}, a1.Status())
+
+	a1.HandleConn(rpcCtx, &stats.ConnEnd{})
+	require.NoError(t, a1.Stop(t.Context()))
+	require.Equal(t, Status{ID: a1.ID(), State: "drained"}, a1.Status())
 }

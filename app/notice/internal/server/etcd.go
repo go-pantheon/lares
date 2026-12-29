@@ -1,25 +1,31 @@
 package server
 
 import (
-	"github.com/go-kratos/kratos/contrib/registry/etcd/v3"
+	"context"
+
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/lares/app/notice/internal/conf"
+	"github.com/go-pantheon/lares/app/notice/internal/data"
+	"github.com/go-pantheon/lares/internal/admission"
 	"github.com/google/wire"
-	"github.com/pkg/errors"
-	etcdclient "go.etcd.io/etcd/client/v3"
 )
 
-var ProviderSet = wire.NewSet(NewHTTPServer, NewGRPCServer, NewRegistrar)
+var ProviderSet = wire.NewSet(admission.NewNotice, NewHTTPServer, NewGRPCServer, NewRegistrar)
 
-func NewRegistrar(conf *conf.Registry) (registry.Registrar, error) {
-	client, err := etcdclient.New(etcdclient.Config{
-		Endpoints: conf.Etcd.Endpoints,
-		Username:  conf.Etcd.Username,
-		Password:  conf.Etcd.Password,
-	})
-	if err != nil {
-		return nil, errors.Wrapf(err, "[etcdclient.New] etcd client create failed")
+func NewRegistrar(cfg *conf.Registry, store *data.Data, a *admission.Admission) (registry.Registrar, func(), error) {
+	var (
+		endpoints          []string
+		username, password string
+	)
+
+	if etcdCfg := cfg.GetEtcd(); etcdCfg != nil {
+		endpoints = etcdCfg.GetEndpoints()
+		username = etcdCfg.GetUsername()
+		password = etcdCfg.GetPassword()
 	}
 
-	return etcd.New(client), nil
+	return admission.NewRegistrar(endpoints, username, password, func(ctx context.Context) bool {
+		return store != nil && store.Pdb != nil && store.Rdb != nil &&
+			store.Pdb.PingContext(ctx) == nil && store.Rdb.Ping(ctx).Err() == nil
+	}, a)
 }

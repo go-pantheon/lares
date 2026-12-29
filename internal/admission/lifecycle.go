@@ -1,4 +1,4 @@
-package server
+package admission
 
 import (
 	"context"
@@ -29,7 +29,7 @@ func (a *Admission) Lifecycle(rr registry.Registrar, servers ...transport.Server
 	l := &lifecycle{Registrar: rr, admission: a, cancel: cancel}
 
 	for i, srv := range servers {
-		servers[i] = accountTransport{srv, l}
+		servers[i] = managedTransport{srv, l}
 	}
 
 	return []kratos.Option{
@@ -67,12 +67,12 @@ func (l *lifecycle) Deregister(ctx context.Context, s *registry.ServiceInstance)
 	return nil
 }
 
-type accountTransport struct {
+type managedTransport struct {
 	transport.Server
 	app *lifecycle
 }
 
-func (s accountTransport) Start(ctx context.Context) error {
+func (s managedTransport) Start(ctx context.Context) error {
 	s.app.record(s.Server.Start(ctx))
 
 	// Kratos stops listeners only after Deregister. An earlier return, even
@@ -85,7 +85,7 @@ func (s accountTransport) Start(ctx context.Context) error {
 	return nil
 }
 
-func (s accountTransport) Stop(ctx context.Context) error {
+func (s managedTransport) Stop(ctx context.Context) error {
 	s.app.record(s.Server.Stop(ctx))
 	s.app.record(ctx.Err())
 

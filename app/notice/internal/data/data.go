@@ -2,13 +2,14 @@ package data
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 
 	"github.com/go-pantheon/fabrica-kit/trace/tracepg"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/data/redis"
 	"github.com/go-pantheon/lares/app/notice/internal/conf"
-	"github.com/pkg/errors"
 	goredis "github.com/redis/go-redis/v9"
 )
 
@@ -21,41 +22,56 @@ type Data struct {
 }
 
 func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
+	database := c.GetPostgresql().GetDatabase()
+	if strings.TrimSpace(database) == "" {
+		return nil, nil, errors.New("postgresql database is required")
+	}
+
+	if c.GetRedis() == nil {
+		return nil, nil, errors.New("redis configuration is required")
+	}
+
 	var (
-		pdb *pg.DB
-		rdb goredis.UniversalClient
+		rdb        goredis.UniversalClient
+		closeRedis func()
 	)
 
 	if c.Redis.Cluster {
-		rdb, cleanup, err = redis.NewCluster(&goredis.ClusterOptions{
-			Addrs:        []string{c.Redis.Addr},
-			Password:     c.Redis.Password,
-			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
-			WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
-			ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
+		rdb, closeRedis, err = redis.NewCluster(&goredis.ClusterOptions{
+			Addrs:                 []string{c.Redis.Addr},
+			Password:              c.Redis.Password,
+			DialTimeout:           c.Redis.DialTimeout.AsDuration(),
+			WriteTimeout:          c.Redis.WriteTimeout.AsDuration(),
+			ReadTimeout:           c.Redis.ReadTimeout.AsDuration(),
+			ContextTimeoutEnabled: true,
 		})
 	} else {
-		rdb, cleanup, err = redis.NewStandalone(&goredis.Options{
-			Addr:         c.Redis.Addr,
-			Password:     c.Redis.Password,
-			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
-			WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
-			ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
+		rdb, closeRedis, err = redis.NewStandalone(&goredis.Options{
+			Addr:                  c.Redis.Addr,
+			Password:              c.Redis.Password,
+			DialTimeout:           c.Redis.DialTimeout.AsDuration(),
+			WriteTimeout:          c.Redis.WriteTimeout.AsDuration(),
+			ReadTimeout:           c.Redis.ReadTimeout.AsDuration(),
+			ContextTimeoutEnabled: true,
 		})
 	}
 
 	if err != nil {
+		if closeRedis != nil {
+			closeRedis()
+		}
+
 		return nil, nil, err
 	}
 
 	pdb, cleanupPg, err := tracepg.NewDB(context.Background(), tracepg.DefaultPostgreSQLConfig(pg.Config{
-		DSN:      c.Postgresql.Source,
-		DBName:   c.Postgresql.Database,
-		MinConns: 10,
-		MaxConns: 100,
+		DSN:    c.Postgresql.Source,
+		DBName: database,
 	}))
 	if err != nil {
-		return nil, nil, errors.Wrapf(err, "new postgres db failed")
+		closeRedis()
+
+		return nil, nil, err
 	}
 
 	d = &Data{
@@ -64,13 +80,8 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 	}
 
 	combinedCleanup := func() {
-		if cleanup != nil {
-			cleanup()
-		}
-
-		if cleanupPg != nil {
-			cleanupPg()
-		}
+		closeRedis()
+		cleanupPg()
 	}
 
 	return d, combinedCleanup, nil

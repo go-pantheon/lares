@@ -111,3 +111,50 @@ func TestUpdateNoticeRoute(t *testing.T) {
 	require.Equal(t, http.StatusOK, put("43", `"id":"43",`))
 	require.Equal(t, []int64{42, 43}, repo.ids)
 }
+
+type failingAdminRepo struct {
+	biz.NoticeRepo
+	err error
+}
+
+func (r failingAdminRepo) GetById(context.Context, int64) (*biz.Notice, error) {
+	return nil, r.err
+}
+
+func (r failingAdminRepo) DeleteById(context.Context, int64) error {
+	return r.err
+}
+
+func TestAdminErrorSanitization(t *testing.T) {
+	t.Parallel()
+
+	const marker = "synthetic-admin-error-marker"
+
+	logger := slog.Default()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{
+			name: "db_failed",
+			err:  xerrors.APIDBFailed(marker).WithMetadata(map[string]string{"sql": marker}).WithCause(xerrors.ErrDBRecordNotFound),
+			want: xerrors.ErrAPIDBFailed,
+		},
+		{
+			name: "record_not_found",
+			err:  xerrors.ErrDBRecordNotFound,
+			want: xerrors.ErrAPINotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			svc := NewNoticeAdmin(logger, biz.NewNoticeUseCase(failingAdminRepo{err: tc.err}, logger))
+			_, err := svc.GetById(t.Context(), &adminv1.GetByIdRequest{Id: 1})
+			require.ErrorIs(t, err, tc.want)
+			require.NotContains(t, err.Error(), marker)
+		})
+	}
+}

@@ -1,4 +1,4 @@
-package server
+package admission
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 
 const controlPathname = "/run/pantheon/control/ops.sock"
 
-var errControl = errors.New("account control unavailable")
+var errControl = errors.New("control unavailable")
 
 func (a *Admission) ListenControl() (func(), error) {
 	return listenControl(controlPathname, a)
@@ -175,7 +175,7 @@ func (a *Admission) handleControl(conn net.Conn) {
 	switch line {
 	case "status\n":
 	case "drain " + a.id + "\n":
-		a.drain(a.id)
+		a.Drain(a.id)
 	default:
 		return
 	}

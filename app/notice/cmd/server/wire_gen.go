@@ -18,6 +18,7 @@ import (
 	data2 "github.com/go-pantheon/lares/app/notice/internal/http/data"
 	"github.com/go-pantheon/lares/app/notice/internal/http/service/v1"
 	"github.com/go-pantheon/lares/app/notice/internal/server"
+	"github.com/go-pantheon/lares/internal/admission"
 	"log/slog"
 )
 
@@ -42,15 +43,23 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	}
 	bizNoticeUseCase := biz2.NewNoticeUseCase(bizNoticeRepo, logger)
 	noticeAdmin := v1_2.NewNoticeAdmin(logger, bizNoticeUseCase)
-	httpServer := server.NewHTTPServer(label, confServer, logger, noticeInterface, noticeAdmin)
-	grpcServer := server.NewGRPCServer(confServer, logger, noticeAdmin)
-	registrar, err := server.NewRegistrar(registry)
+	admissionAdmission := admission.NewNotice()
+	httpServer := server.NewHTTPServer(label, confServer, logger, noticeInterface, noticeAdmin, admissionAdmission)
+	grpcServer := server.NewGRPCServer(confServer, logger, noticeAdmin, admissionAdmission)
+	registrar, cleanup2, err := server.NewRegistrar(registry, dataData, admissionAdmission)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(httpServer, grpcServer, healthServer, label, registrar, logger)
+	app, cleanup3, err := newApp(httpServer, grpcServer, healthServer, label, registrar, logger, admissionAdmission)
+	if err != nil {
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup3()
+		cleanup2()
 		cleanup()
 	}, nil
 }

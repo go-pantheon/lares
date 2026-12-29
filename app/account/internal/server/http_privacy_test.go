@@ -52,7 +52,7 @@ func TestAccountHTTPPrivacy(t *testing.T) {
 	require.NoError(t, err)
 
 	admission := NewAdmission()
-	admission.refresh(time.Now(), true)
+	admission.Refresh(time.Now(), true)
 
 	srv := NewHTTPServer(&conf.Label{Profile: "dev"}, &conf.Server{Http: &conf.Server_HTTP{}}, logger, ifacev1.NewAccountInterface(logger, uc), nil, admission)
 

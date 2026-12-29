@@ -2,9 +2,11 @@ package v1
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 
+	kerrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xtime"
@@ -21,6 +23,10 @@ type NoticeAdmin struct {
 }
 
 func NewNoticeAdmin(logger *slog.Logger, uc *biz.NoticeUseCase) *NoticeAdmin {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &NoticeAdmin{
 		log: logger.With("module", "notice/admin/notice/v1"),
 		uc:  uc,
@@ -28,9 +34,9 @@ func NewNoticeAdmin(logger *slog.Logger, uc *biz.NoticeUseCase) *NoticeAdmin {
 }
 
 func (s *NoticeAdmin) GetById(ctx context.Context, req *adminv1.GetByIdRequest) (*adminv1.GetByIdResponse, error) {
-	item, err := s.uc.GetById(ctx, req.Id)
+	item, err := s.uc.GetById(ctx, req.GetId())
 	if err != nil {
-		return nil, err
+		return nil, noticeError(err)
 	}
 
 	reply := &adminv1.GetByIdResponse{
@@ -49,7 +55,7 @@ func (s *NoticeAdmin) GetList(ctx context.Context, req *adminv1.GetListRequest) 
 
 	bos, count, err := s.uc.GetList(ctx, start, limit)
 	if err != nil {
-		return nil, err
+		return nil, noticeError(err)
 	}
 
 	reply := &adminv1.GetListResponse{
@@ -66,12 +72,12 @@ func (s *NoticeAdmin) GetList(ctx context.Context, req *adminv1.GetListRequest) 
 }
 
 func (s *NoticeAdmin) Create(ctx context.Context, req *adminv1.CreateRequest) (*adminv1.CreateResponse, error) {
-	if err := checkParam(req.Item); err != nil {
+	if err := checkParam(req.GetItem()); err != nil {
 		return nil, err
 	}
 
-	if err := s.uc.Create(ctx, noticeDto2Bo(req.Item)); err != nil {
-		return nil, err
+	if err := s.uc.Create(ctx, noticeDto2Bo(req.GetItem())); err != nil {
+		return nil, noticeError(err)
 	}
 
 	return &adminv1.CreateResponse{
@@ -80,19 +86,20 @@ func (s *NoticeAdmin) Create(ctx context.Context, req *adminv1.CreateRequest) (*
 }
 
 func (s *NoticeAdmin) Update(ctx context.Context, req *adminv1.UpdateRequest) (*adminv1.UpdateResponse, error) {
-	if err := checkParam(req.Item); err != nil {
+	dto := req.GetItem()
+	if err := checkParam(dto); err != nil {
 		return nil, err
 	}
 
-	if req.Id <= 0 || (req.Item.Id != 0 && req.Item.Id != req.Id) {
+	if req.GetId() <= 0 || (dto.Id != 0 && dto.Id != req.GetId()) {
 		return nil, xerrors.APIParamInvalid("invalid notice id")
 	}
 
-	item := noticeDto2Bo(req.Item)
-	item.Id = req.Id
+	item := noticeDto2Bo(dto)
+	item.Id = req.GetId()
 
 	if err := s.uc.Update(ctx, item); err != nil {
-		return nil, err
+		return nil, noticeError(err)
 	}
 
 	return &adminv1.UpdateResponse{
@@ -101,8 +108,8 @@ func (s *NoticeAdmin) Update(ctx context.Context, req *adminv1.UpdateRequest) (*
 }
 
 func (s *NoticeAdmin) Delete(ctx context.Context, req *adminv1.DeleteRequest) (*adminv1.DeleteResponse, error) {
-	if err := s.uc.Delete(ctx, req.Id); err != nil {
-		return nil, err
+	if err := s.uc.Delete(ctx, req.GetId()); err != nil {
+		return nil, noticeError(err)
 	}
 
 	return &adminv1.DeleteResponse{
@@ -110,12 +117,33 @@ func (s *NoticeAdmin) Delete(ctx context.Context, req *adminv1.DeleteRequest) (*
 	}, nil
 }
 
+// Keep public error categories without forwarding metadata, input values, or
+// underlying causes to transport encoders and tracing middleware.
+func noticeError(err error) error {
+	for _, public := range []*kerrors.Error{
+		xerrors.ErrAPIAuthFailed, xerrors.ErrAPIStatusIllegal,
+		xerrors.ErrAPIParamInvalid, xerrors.ErrAPIPageParamInvalid,
+		xerrors.ErrAPINotFound, xerrors.ErrAPIAlreadyExists,
+		xerrors.ErrAPIDBFailed, xerrors.ErrAPICodecFailed,
+	} {
+		if errors.Is(err, public) {
+			return kerrors.New(int(public.Code), public.Reason, "notice request failed")
+		}
+	}
+
+	if errors.Is(err, xerrors.ErrDBRecordNotFound) {
+		return xerrors.APINotFound("notice not found")
+	}
+
+	return kerrors.InternalServer(kerrors.UnknownReason, "notice request failed")
+}
+
 func buildGetListCond(req *adminv1.GetListRequest) (start, limit int64, err error) {
-	if req.PageSize > profile.MaxPageSize {
+	if req.GetPageSize() > profile.MaxPageSize {
 		return 0, 0, xerrors.APIPageParamInvalid("page size too large")
 	}
 
-	return pagination.StartLimit(req.Page, req.PageSize)
+	return pagination.StartLimit(req.GetPage(), req.GetPageSize())
 }
 
 func noticeBo2dto(bo *biz.Notice) *adminv1.NoticeProto {

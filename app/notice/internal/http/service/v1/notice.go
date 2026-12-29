@@ -16,13 +16,17 @@ type NoticeInterface struct {
 }
 
 func NewNoticeInterface(logger *slog.Logger, uc *biz.NoticeUseCase) *NoticeInterface {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &NoticeInterface{
 		log: logger.With("module", "notice/interface/v1/notice"),
 		uc:  uc,
 	}
 }
 
-func (s *NoticeInterface) NoticeList(ctx context.Context, req *v1.NoticeListRequest) (*v1.NoticeListResponse, error) {
+func (s *NoticeInterface) NoticeList(ctx context.Context, _ *v1.NoticeListRequest) (*v1.NoticeListResponse, error) {
 	reply := &v1.NoticeListResponse{
 		Code: v1.NoticeListResponse_CODE_SUCCEEDED,
 		List: make([]*v1.Notice, 0),
@@ -30,7 +34,10 @@ func (s *NoticeInterface) NoticeList(ctx context.Context, req *v1.NoticeListRequ
 
 	list, err := s.uc.NoticeList(ctx)
 	if err != nil {
-		s.log.ErrorContext(ctx, "[NoticeInterface.NoticeList] 失败", "error", err)
+		if s.log != nil {
+			s.log.ErrorContext(ctx, "notice list failed")
+		}
+
 		return reply, nil
 	}
 

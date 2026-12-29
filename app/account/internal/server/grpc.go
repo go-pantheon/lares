@@ -21,7 +21,7 @@ func NewGRPCServer(c *conf.Server, logger *slog.Logger,
 	v1Admin *v1.AccountAdmin, admission *Admission,
 ) *kgrpc.Server {
 	var opts = []kgrpc.ServerOption{
-		kgrpc.UnaryInterceptor(admission.unary),
+		kgrpc.UnaryInterceptor(admission.Unary),
 		kgrpc.Middleware(
 			middleware.Chain(
 				admission.recorder().middleware(),

@@ -200,14 +200,14 @@ func TestAccountSLIMetricsOuterLayersNoDoubleCountAndPrivacy(t *testing.T) {
 	srv.ServeHTTP(recHTTP, reqClosed)
 	require.Equal(t, http.StatusServiceUnavailable, recHTTP.Code)
 
-	_, grpcErr := admission.unary(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/account.admin.account.v1.AccountAdmin/List"}, func(context.Context, any) (any, error) {
+	_, grpcErr := admission.Unary(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/account.admin.account.v1.AccountAdmin/List"}, func(context.Context, any) (any, error) {
 		t.Fatal("should not reach handler while closed")
 		return nil, nil
 	})
 	require.Equal(t, codes.Unavailable, status.Code(grpcErr))
 
 	// 2. Ready: CODEC error (outer ErrorEncoder), panic (caught by recovery), normal auth rejection, and 404 (unobserved).
-	admission.refresh(time.Now(), true)
+	admission.Refresh(time.Now(), true)
 
 	reqCodec := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/accounts/v1/token", strings.NewReader(`{}`))
 	reqCodec.Header.Set("Content-Type", "application/"+privacyMarker)
@@ -294,7 +294,7 @@ func TestAccountSLIMetricsDefaultEndpointExposureAndConcurrency(t *testing.T) {
 
 	// Trigger one admission_closed through default recorder and verify real health.NewServer /metrics endpoint exposes it.
 	recHTTP := httptest.NewRecorder()
-	a1.filter(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(
+	a1.Filter(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(
 		recHTTP,
 		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/accounts/v1/token", nil),
 	)
@@ -359,11 +359,11 @@ func BenchmarkSLIHTTPFilterAndMiddleware(b *testing.B) {
 
 	admission := NewAdmission()
 	admission.sli = rec
-	admission.refresh(time.Now(), true)
+	admission.Refresh(time.Now(), true)
 
 	mw := rec.middleware()
 	inner := mw(func(context.Context, any) (any, error) { return nil, nil })
-	filtered := admission.filter(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	filtered := admission.Filter(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		ctx := transport.NewServerContext(r.Context(), sliTestTransport{op: api.OperationAccountInterfaceToken})
 		_, _ = inner(ctx, nil)
 	}))

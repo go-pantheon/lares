@@ -1,3 +1,18 @@
+# Notice 服务配置模板（固定注册服务名：lares.notice.interface）。
+#
+# 控制目录与部署要求：
+# - 每个 notice 实例必须独占私有的 /run/pantheon/control 目录（权限 0700，socket /run/pantheon/control/ops.sock 权限 0600），
+#   严禁与 account 或其他 notice 实例共用同一控制目录。
+# - 健康检查独立监听 8000 端口（提供 /readyz），业务入口固定监听 HTTP 8100 与 gRPC 9100，
+#   且注册到 etcd 的业务地址须为可路由的非零单宿主 IP（可通过 PANTHEON_POD_IP 指定）。
+#
+# 旧模板迁移说明：
+# - 移除无效的 platform 段（notice 配置结构不含 OAuth 平台项）。
+# - 将 data.postgres（driver/max_idle_conns/max_open_conns）迁移为 data.postgresql（source/database）；
+#   PostgreSQL 连接与探测超时以所固定依赖（tracepg.NewDB / pgx 默认配置及 DSN 参数）为准，
+#   不再配置会被 tracepg.NewDB 忽略的 postgresql.dial_timeout。
+# - 补充 server.health（0.0.0.0:8000）与 data.redis.dial_timeout / cluster 字段。
+# - 将业务监听端口由 8002/9002 迁移至 8100/9100。
 label:
   service: "${SERVICE:lares.notice.interface}"
   profile: "${PROFILE:DEV}"
@@ -11,32 +26,21 @@ log:
   type: zap
   level: debug
 server:
+  health: 0.0.0.0:8000
   http:
-    addr: 0.0.0.0:8002
+    addr: "${POD_IP:0.0.0.0}:8100"
     timeout: 5s
   grpc:
-    addr: 0.0.0.0:9002
+    addr: "${POD_IP:0.0.0.0}:9100"
     timeout: 5s
 data:
-  postgres:
-    driver: postgres
-    source: host=localhost user={{PG_USER}} password={{PG_PASSWORD}} dbname=rec_account port=5432 TimeZone=Asia/Singapore
-    max_idle_conns: 20
-    max_open_conns: 200
+  postgresql:
+    source: ${POSTGRES_SOURCE}
+    database: ${POSTGRES_DATABASE}
   redis:
-    addr: localhost:6379
-    password: {{REDIS_PASSWORD}}
-    read_timeout: 0.5s
-    write_timeout: 0.5s
-platform:
-  apple:
-    aud: {{APPLE_AUD}}
-    iss: {{APPLE_ISS}}
-  google:
-    aud: {{GOOGLE_AUD}}
-    iss1: {{GOOGLE_ISS1}}
-    iss2: {{GOOGLE_ISS2}}
-    json: {{GOOGLE_JSON}}
-  facebook:
-    app_id: {{FACEBOOK_APP_ID}}
-    app_secret: {{FACEBOOK_APP_SECRET}}
+    addr: ${REDIS_ADDR}
+    password: ${REDIS_PASSWORD}
+    cluster: false
+    dial_timeout: ${REDIS_DIAL_TIMEOUT:1s}
+    read_timeout: ${REDIS_READ_TIMEOUT:0.5s}
+    write_timeout: ${REDIS_WRITE_TIMEOUT:0.5s}

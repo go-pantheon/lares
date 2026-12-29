@@ -24,8 +24,12 @@ type NoticeUseCase struct {
 }
 
 func NewNoticeUseCase(repo NoticeRepo, logger *slog.Logger) *NoticeUseCase {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &NoticeUseCase{
-		log:  logger.With("module", "account/biz/notice"),
+		log:  logger.With("module", "notice/http/biz/notice"),
 		repo: repo,
 	}
 }
