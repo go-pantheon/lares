@@ -40,13 +40,63 @@ const (
 		  AND c.relkind = 'r'
 		  AND c.relpersistence = 'p'`
 
-	inspectNoticesStructureSQL = `WITH cols AS (
+	inspectNoticesStructureSQL = `WITH RECURSIVE cols AS (
 		SELECT a.attnum, a.attname, a.atttypid, a.atttypmod, a.attnotnull,
 		       a.atthasdef, a.attidentity, a.attgenerated
 		FROM pg_catalog.pg_attribute a
 		WHERE a.attrelid = $1::oid
 		  AND a.attnum > 0
 		  AND NOT a.attisdropped
+	), extra_cols AS (
+		SELECT c.attnum, c.atttypid, c.attnotnull, c.atthasdef,
+		       pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS col_default
+		FROM cols c
+		LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = $1::oid AND d.adnum = c.attnum
+		WHERE c.attname NOT IN ('id', 'title', 'content', 'sort', 'start_time', 'end_time', 'created_at', 'updated_at')
+		  AND c.attidentity = ''
+		  AND c.attgenerated = ''
+	), extra_type_chain AS (
+		SELECT ec.attnum,
+		       t.oid AS type_oid,
+		       t.typtype,
+		       t.typbasetype,
+		       t.typnotnull
+		FROM extra_cols ec
+		JOIN pg_catalog.pg_type t ON t.oid = ec.atttypid
+		UNION ALL
+		SELECT etc.attnum,
+		       bt.oid,
+		       bt.typtype,
+		       bt.typbasetype,
+		       bt.typnotnull
+		FROM extra_type_chain etc
+		JOIN pg_catalog.pg_type bt ON bt.oid = etc.typbasetype
+		WHERE etc.typtype = 'd'
+		  AND etc.typbasetype <> 0
+	), extra_col_effective AS (
+		SELECT ec.attnum,
+		       (ec.attnotnull OR COALESCE((
+		           SELECT bool_or(c.typnotnull OR EXISTS (
+		               SELECT 1
+		               FROM pg_catalog.pg_constraint dc
+		               WHERE dc.contypid = c.type_oid
+		                 AND dc.contype = 'n'
+		           ))
+		           FROM extra_type_chain c
+		           WHERE c.attnum = ec.attnum
+		             AND c.typtype = 'd'
+		       ), false)) AS effective_not_null,
+		       CASE
+		           WHEN ec.atthasdef THEN ec.col_default
+		           ELSE (
+		               SELECT pg_catalog.pg_get_expr(t.typdefaultbin, 0)
+		               FROM pg_catalog.pg_type t
+		               WHERE t.oid = ec.atttypid
+		                 AND t.typtype = 'd'
+		                 AND t.typdefaultbin IS NOT NULL
+		           )
+		       END AS effective_default
+		FROM extra_cols ec
 	), id_col AS (
 		SELECT attnum, atthasdef, attidentity
 		FROM cols
@@ -94,12 +144,12 @@ const (
 					AND atttypid = 'timestamptz'::regtype AND attidentity = '')
 			)),
 		NOT EXISTS (
-			SELECT 1 FROM cols
-			WHERE attname NOT IN ('id', 'title', 'content', 'sort', 'start_time', 'end_time', 'created_at', 'updated_at')
-			  AND attnotnull
-			  AND NOT atthasdef
-			  AND attidentity = ''
-			  AND attgenerated = ''
+			SELECT 1 FROM extra_col_effective
+			WHERE effective_not_null
+			  AND (
+			      effective_default IS NULL
+			      OR btrim(effective_default) ~ '^\(*NULL(::[^)]+)?\)*(::.+)?$'
+			  )
 		),
 		EXISTS (
 			SELECT 1

@@ -256,7 +256,7 @@ func (c *localPGCluster) setupRoles(t *testing.T, dbName, initRole, appRole stri
 	}
 }
 
-func (c *localPGCluster) grantAppCRUD(t *testing.T, dbName, appRole, seqName string) {
+func (c *localPGCluster) grantAppCRUD(t *testing.T, dbName, appRole string) {
 	t.Helper()
 
 	admin := c.connect(t, "postgres", dbName)
@@ -267,7 +267,7 @@ func (c *localPGCluster) grantAppCRUD(t *testing.T, dbName, appRole, seqName str
 	_, err := admin.Exec(ctx, "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.notices TO "+pgx.Identifier{appRole}.Sanitize())
 	require.NoError(t, err)
 
-	_, err = admin.Exec(ctx, "GRANT USAGE ON SEQUENCE "+seqName+" TO "+pgx.Identifier{appRole}.Sanitize())
+	_, err = admin.Exec(ctx, "GRANT USAGE ON SEQUENCE public.notices_id_seq TO "+pgx.Identifier{appRole}.Sanitize())
 	require.NoError(t, err)
 }
 
@@ -330,7 +330,7 @@ func TestNoticeSchemaLifecycleAndRestrictedRepos(t *testing.T) {
 		require.NoError(t, data.InitNoticeSchema(ctx, initConn))
 
 		// Grant only runtime CRUD + sequence USAGE (no CREATE).
-		cluster.grantAppCRUD(t, dbName, appRole, "public.notices_id_seq")
+		cluster.grantAppCRUD(t, dbName, appRole)
 
 		// Verify does not consume sequence values.
 		var (
@@ -503,7 +503,7 @@ func TestNoticeSchemaLifecycleAndRestrictedRepos(t *testing.T) {
 			require.NoError(t, err)
 		}
 
-		cluster.grantAppCRUD(t, dbName, appRole, "public.notices_id_seq")
+		cluster.grantAppCRUD(t, dbName, appRole)
 		appConn := cluster.connect(t, appRole, dbName)
 		require.NoError(t, data.VerifyNoticeSchema(ctx, appConn))
 	})
@@ -546,7 +546,7 @@ func TestNoticeSchemaLifecycleAndRestrictedRepos(t *testing.T) {
 		require.NoError(t, data.InitNoticeSchema(ctx, initConn))
 
 		// Grant CRUD and USAGE only on unrelated notices_id_seq -> verify MUST FAIL!
-		cluster.grantAppCRUD(t, dbName, appRole, "public.notices_id_seq")
+		cluster.grantAppCRUD(t, dbName, appRole)
 		appConn := cluster.connect(t, appRole, dbName)
 		require.Error(t, data.VerifyNoticeSchema(ctx, appConn))
 
@@ -769,6 +769,91 @@ func TestNoticeSchemaLifecycleAndRestrictedRepos(t *testing.T) {
 				checkSQL:  "SELECT title FROM public.notices",
 				wantValue: "extra-req",
 			},
+			{
+				name: "extra_required_column_null_default",
+				setupSQL: `
+					CREATE TABLE public.notices (
+						id BIGSERIAL PRIMARY KEY,
+						title TEXT NOT NULL,
+						content TEXT NOT NULL,
+						sort BIGINT NOT NULL DEFAULT 0,
+						start_time TIMESTAMPTZ NOT NULL,
+						end_time TIMESTAMPTZ NOT NULL,
+						created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						extra_required TEXT NOT NULL DEFAULT NULL
+					);
+					INSERT INTO public.notices (title, content, start_time, end_time, extra_required)
+					VALUES ('extra-null-def', 'body', NOW(), NOW(), 'must-keep');
+				`,
+				checkSQL:  "SELECT title FROM public.notices",
+				wantValue: "extra-null-def",
+			},
+			{
+				name: "extra_required_domain_without_default",
+				setupSQL: `
+					CREATE DOMAIN public.required_text AS TEXT NOT NULL;
+					CREATE TABLE public.notices (
+						id BIGSERIAL PRIMARY KEY,
+						title TEXT NOT NULL,
+						content TEXT NOT NULL,
+						sort BIGINT NOT NULL DEFAULT 0,
+						start_time TIMESTAMPTZ NOT NULL,
+						end_time TIMESTAMPTZ NOT NULL,
+						created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						extra_dom public.required_text
+					);
+					INSERT INTO public.notices (title, content, start_time, end_time, extra_dom)
+					VALUES ('extra-dom', 'body', NOW(), NOW(), 'must-keep');
+				`,
+				checkSQL:  "SELECT title FROM public.notices",
+				wantValue: "extra-dom",
+			},
+			{
+				name: "extra_nested_required_domain_without_default",
+				setupSQL: `
+					CREATE DOMAIN public.base_required_text AS TEXT NOT NULL;
+					CREATE DOMAIN public.nested_required_text AS public.base_required_text;
+					CREATE TABLE public.notices (
+						id BIGSERIAL PRIMARY KEY,
+						title TEXT NOT NULL,
+						content TEXT NOT NULL,
+						sort BIGINT NOT NULL DEFAULT 0,
+						start_time TIMESTAMPTZ NOT NULL,
+						end_time TIMESTAMPTZ NOT NULL,
+						created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						extra_nested public.nested_required_text
+					);
+					INSERT INTO public.notices (title, content, start_time, end_time, extra_nested)
+					VALUES ('extra-nested-dom', 'body', NOW(), NOW(), 'must-keep');
+				`,
+				checkSQL:  "SELECT title FROM public.notices",
+				wantValue: "extra-nested-dom",
+			},
+			{
+				name: "extra_nested_domain_null_default_override",
+				setupSQL: `
+					CREATE DOMAIN public.base_default_text AS TEXT NOT NULL DEFAULT 'base-ok';
+					CREATE DOMAIN public.nested_null_text AS public.base_default_text DEFAULT NULL;
+					CREATE TABLE public.notices (
+						id BIGSERIAL PRIMARY KEY,
+						title TEXT NOT NULL,
+						content TEXT NOT NULL,
+						sort BIGINT NOT NULL DEFAULT 0,
+						start_time TIMESTAMPTZ NOT NULL,
+						end_time TIMESTAMPTZ NOT NULL,
+						created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						extra_nested public.nested_null_text
+					);
+					INSERT INTO public.notices (title, content, start_time, end_time, extra_nested)
+					VALUES ('extra-nested-null', 'body', NOW(), NOW(), 'must-keep');
+				`,
+				checkSQL:  "SELECT title FROM public.notices",
+				wantValue: "extra-nested-null",
+			},
 		}
 
 		for i, tc := range cases {
@@ -841,5 +926,148 @@ func TestNoticeSchemaLifecycleAndRestrictedRepos(t *testing.T) {
 
 		require.NoError(t, superConn.QueryRow(ctx, "SELECT title FROM other_ns.notices").Scan(&title))
 		require.Equal(t, "other-only", title)
+	})
+
+	t.Run("extra_domain_columns_recovery_and_compatibility", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			dbName   = "notice_domain_recovery"
+			initRole = "notice_init_dr"
+			appRole  = "notice_app_dr"
+		)
+
+		cluster.createIsolatedDB(t, dbName)
+		cluster.setupRoles(t, dbName, initRole, appRole)
+
+		superConn := cluster.connect(t, "postgres", dbName)
+		_, err := superConn.Exec(ctx, `
+			CREATE DOMAIN public.required_text AS TEXT NOT NULL;
+			CREATE DOMAIN public.base_nested_text AS TEXT NOT NULL;
+			CREATE DOMAIN public.nested_required_text AS public.base_nested_text;
+			CREATE DOMAIN public.base_inherited_text AS TEXT NOT NULL DEFAULT 'inherited-default';
+			CREATE DOMAIN public.nested_inherited_text AS public.base_inherited_text;
+			CREATE TABLE public.notices (
+				id BIGSERIAL PRIMARY KEY,
+				title TEXT NOT NULL,
+				content TEXT NOT NULL,
+				sort BIGINT NOT NULL DEFAULT 0,
+				start_time TIMESTAMPTZ NOT NULL,
+				end_time TIMESTAMPTZ NOT NULL,
+				created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				extra_dom public.required_text,
+				extra_nested public.nested_required_text,
+				extra_inherited public.nested_inherited_text
+			);
+		`)
+		require.NoError(t, err)
+
+		cluster.grantAppCRUD(t, dbName, appRole)
+
+		initConn := cluster.connect(t, initRole, dbName)
+		appConn := cluster.connect(t, appRole, dbName)
+
+		// Without defaults on required domains, init, verify, and both repos must reject.
+		require.Error(t, data.InitNoticeSchema(ctx, initConn))
+		require.Error(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		pdbFail, cleanupFail, err := pg.NewDBSimple(cluster.dsn(appRole, dbName), dbName)
+		require.NoError(t, err)
+		defer cleanupFail()
+
+		failStore := &data.Data{Pdb: pdbFail}
+		_, err = httpdata.NewNoticeData(failStore, slog.New(slog.DiscardHandler))
+		require.Error(t, err)
+		_, err = admindata.NewNoticeData(failStore, slog.New(slog.DiscardHandler))
+		require.Error(t, err)
+
+		// Setting only one domain default still rejects because nested_required_text has no default.
+		_, err = superConn.Exec(ctx, "ALTER DOMAIN public.required_text SET DEFAULT 'dom-default'")
+		require.NoError(t, err)
+		require.Error(t, data.InitNoticeSchema(ctx, initConn))
+		require.Error(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		// Adding a default to base_nested_text AFTER nested_required_text was created does
+		// not populate nested_required_text's own default in PostgreSQL, so it must still reject.
+		_, err = superConn.Exec(ctx, "ALTER DOMAIN public.base_nested_text SET DEFAULT 'late-base-default'")
+		require.NoError(t, err)
+		require.Error(t, data.InitNoticeSchema(ctx, initConn))
+		require.Error(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		// Recovery via nested domain's own default makes all domain columns valid for real CRUD,
+		// alongside nested_inherited_text which inherited its default at CREATE DOMAIN time.
+		_, err = superConn.Exec(ctx, "ALTER DOMAIN public.nested_required_text SET DEFAULT 'nested-default'")
+		require.NoError(t, err)
+		require.NoError(t, data.InitNoticeSchema(ctx, initConn))
+		require.NoError(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		pdbOK, cleanupOK, err := pg.NewDBSimple(cluster.dsn(appRole, dbName), dbName)
+		require.NoError(t, err)
+		defer cleanupOK()
+
+		okStore := &data.Data{Pdb: pdbOK}
+		httpRepo, err := httpdata.NewNoticeData(okStore, slog.New(slog.DiscardHandler))
+		require.NoError(t, err)
+		adminRepo, err := admindata.NewNoticeData(okStore, slog.New(slog.DiscardHandler))
+		require.NoError(t, err)
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		first := &adminbiz.Notice{
+			Title:     "domain-default-insert",
+			Content:   "body",
+			Sort:      1,
+			StartTime: now.Add(-time.Hour),
+			EndTime:   now.Add(time.Hour),
+		}
+		require.NoError(t, adminRepo.Insert(ctx, first))
+
+		var gotDom, gotNested, gotInherited string
+
+		require.NoError(t, superConn.QueryRow(
+			ctx,
+			"SELECT extra_dom, extra_nested, extra_inherited FROM public.notices WHERE id = $1",
+			first.Id,
+		).Scan(&gotDom, &gotNested, &gotInherited))
+		require.Equal(t, "dom-default", gotDom)
+		require.Equal(t, "nested-default", gotNested)
+		require.Equal(t, "inherited-default", gotInherited)
+
+		pubList, err := httpRepo.NoticeList(ctx, now)
+		require.NoError(t, err)
+		require.Len(t, pubList, 1)
+
+		// Overriding the nested domain default with NULL must be rejected again.
+		_, err = superConn.Exec(ctx, "ALTER DOMAIN public.nested_required_text SET DEFAULT NULL")
+		require.NoError(t, err)
+		require.Error(t, data.InitNoticeSchema(ctx, initConn))
+		require.Error(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		// Recovering with a non-null column default overrides domain NULL default,
+		// and a literal string 'NULL' default on domain is accepted as a valid non-null constant.
+		_, err = superConn.Exec(ctx, "ALTER DOMAIN public.required_text SET DEFAULT 'NULL'")
+		require.NoError(t, err)
+		_, err = superConn.Exec(ctx, "ALTER TABLE public.notices ALTER COLUMN extra_nested SET DEFAULT 'col-default'")
+		require.NoError(t, err)
+		require.NoError(t, data.InitNoticeSchema(ctx, initConn))
+		require.NoError(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		second := &adminbiz.Notice{
+			Title:     "column-default-insert",
+			Content:   "body2",
+			Sort:      2,
+			StartTime: now.Add(-time.Hour),
+			EndTime:   now.Add(time.Hour),
+		}
+		require.NoError(t, adminRepo.Insert(ctx, second))
+
+		require.NoError(t, superConn.QueryRow(
+			ctx,
+			"SELECT extra_dom, extra_nested, extra_inherited FROM public.notices WHERE id = $1",
+			second.Id,
+		).Scan(&gotDom, &gotNested, &gotInherited))
+		require.Equal(t, "NULL", gotDom)
+		require.Equal(t, "col-default", gotNested)
+		require.Equal(t, "inherited-default", gotInherited)
 	})
 }
