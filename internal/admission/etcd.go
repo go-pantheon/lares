@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,11 +78,13 @@ type registrar struct {
 	client       *etcdclient.Client
 	admission    *Admission
 	dependencies func(context.Context) bool
+	target       RegistryTarget
 	mu           sync.Mutex
 	keys         [3]registrationKey
 	lease        etcdclient.LeaseID
 	cluster      uint64
-	endpoint     string
+	endpoints    []string
+	conn         *grpc.ClientConn
 	revision     int64
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
@@ -89,40 +92,111 @@ type registrar struct {
 	retireErr    error
 }
 
-func registrationClient(endpoints []string, username, password string) (*etcdclient.Client, error) {
-	if len(endpoints) != 1 || endpoints[0] == "" {
+func registrationClient(endpoints []string, username, password string, dialOpts ...grpc.DialOption) (*etcdclient.Client, error) {
+	if len(endpoints) == 0 || len(endpoints) > maxEtcdEndpoints {
 		return nil, errRegistration
 	}
 
+	for i, ep := range endpoints {
+		if ep == "" || slices.Contains(endpoints[:i], ep) {
+			return nil, errRegistration
+		}
+	}
+
+	opts := make([]grpc.DialOption, 0, len(dialOpts)+1)
+	opts = append(opts, grpc.WithDisableRetry())
+	opts = append(opts, dialOpts...)
+
 	return etcdclient.New(etcdclient.Config{
-		Endpoints:   []string{endpoints[0]},
+		Endpoints:   slices.Clone(endpoints),
 		Username:    username,
 		Password:    password,
 		DialTimeout: 3 * time.Second,
 		// v3.7 counts the initial attempt. Zero would restore the retry default.
 		MaxUnaryRetries: 1,
-		DialOptions:     []grpc.DialOption{grpc.WithDisableRetry()},
+		DialOptions:     opts,
 		Logger:          zap.NewNop(),
 	})
 }
 
 func NewRegistrar(endpoints []string, username, password string, dependencies func(context.Context) bool, a *Admission) (registry.Registrar, func(), error) {
-	if a == nil || (a.service != accountService && a.service != noticeService) || !validID(a.id) || dependencies == nil {
-		return nil, nil, errRegistration
-	}
-
-	client, err := registrationClient(endpoints, username, password)
+	target, err := ResolveRegistryTarget(endpoints)
 	if err != nil {
 		return nil, nil, errRegistration
 	}
 
-	r := &registrar{client: client, admission: a, dependencies: dependencies}
+	return NewRegistrarWithTarget(target, username, password, dependencies, a)
+}
+
+func NewRegistrarWithTarget(target RegistryTarget, username, password string, dependencies func(context.Context) bool, a *Admission, dialOpts ...grpc.DialOption) (registry.Registrar, func(), error) {
+	if a == nil || (a.service != accountService && a.service != noticeService) || !validID(a.id) || dependencies == nil {
+		return nil, nil, errRegistration
+	}
+
+	validated, err := validateTarget(target)
+	if err != nil {
+		return nil, nil, errRegistration
+	}
+
+	client, err := registrationClient(validated.Endpoints, username, password, dialOpts...)
+	if err != nil {
+		return nil, nil, errRegistration
+	}
+
+	r := &registrar{client: client, admission: a, dependencies: dependencies, target: validated}
 
 	return r, func() {
 		r.stop()
 
 		_ = client.Close()
 	}, nil
+}
+
+func (r *registrar) pinTarget(ctx context.Context) error {
+	if r.client == nil {
+		return errRegistration
+	}
+
+	eps := r.client.Endpoints()
+	if len(r.target.Endpoints) == 0 {
+		if len(eps) != 1 || eps[0] == "" {
+			return errRegistration
+		}
+	} else if !slices.Equal(eps, r.target.Endpoints) {
+		return errRegistration
+	}
+
+	if r.target.ClusterID != 0 {
+		for _, ep := range eps {
+			probeCtx, cancel := context.WithTimeout(ctx, preflightTimeout)
+			resp, err := r.client.Status(probeCtx, ep)
+
+			cancel()
+
+			if err != nil || resp == nil || resp.Header.GetClusterId() != r.target.ClusterID {
+				return errRegistration
+			}
+		}
+	}
+
+	r.endpoints = slices.Clone(eps)
+	r.conn = r.client.ActiveConnection()
+
+	if !r.sameTarget() || ctx.Err() != nil {
+		return errRegistration
+	}
+
+	return nil
+}
+
+func (r *registrar) validGrant(grant *etcdclient.LeaseGrantResponse) bool {
+	return grant != nil && grant.ID != etcdclient.NoLease && grant.GetClusterId() != 0 &&
+		(r.target.ClusterID == 0 || grant.GetClusterId() == r.target.ClusterID) &&
+		grant.TTL > 0 && grant.Error == "" && r.sameTarget()
+}
+
+func (r *registrar) targetDrifted() bool {
+	return len(r.endpoints) > 0 && !r.sameTarget()
 }
 
 func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) error {
@@ -139,18 +213,18 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) e
 		return errRegistration
 	}
 
-	endpoints := r.client.Endpoints()
-	if len(endpoints) != 1 || endpoints[0] == "" {
-		return errRegistration
-	}
-
-	grant, err := r.client.Grant(ctx, 15)
-	if err != nil || grant == nil || grant.ID == etcdclient.NoLease || grant.GetClusterId() == 0 || grant.TTL <= 0 || grant.Error != "" {
+	if err := r.pinTarget(ctx); err != nil {
 		r.admission.fail(errRegistration)
 		return errRegistration
 	}
 
-	r.endpoint, r.cluster = endpoints[0], grant.GetClusterId()
+	grant, err := r.client.Grant(ctx, 15)
+	if err != nil || !r.validGrant(grant) {
+		r.admission.fail(errRegistration)
+		return errRegistration
+	}
+
+	r.cluster = grant.GetClusterId()
 	node := s.Metadata[profile.NodeKey]
 	keys := [3]registrationKey{
 		{"/microservices/" + s.Name + "/" + s.ID, string(value), grant.ID},
@@ -169,13 +243,13 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) e
 		puts[i] = etcdclient.OpPut(item.key, item.value, etcdclient.WithLease(item.lease))
 	}
 
-	if !r.sameEndpoint() {
+	if !r.sameTarget() {
 		r.admission.fail(errRegistration)
 		return errRegistration
 	}
 
 	result, err := r.client.Txn(ctx).If(absent[:]...).Then(puts[:]...).Commit()
-	if err != nil || !r.registered(result, grant.GetRevision()) {
+	if err != nil || !r.registered(result, grant.GetRevision()) || ctx.Err() != nil {
 		// The transaction may have committed. Never clear evidence on a failed start.
 		r.admission.fail(errRegistration)
 		return errRegistration
@@ -194,7 +268,7 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) e
 
 func (r *registrar) registered(tx *etcdclient.TxnResponse, prior int64) bool {
 	if tx == nil || !tx.Succeeded || prior < 0 || tx.Header.GetClusterId() != r.cluster ||
-		tx.Header.GetRevision() <= prior || len(tx.Responses) != len(r.keys) || !r.sameEndpoint() {
+		tx.Header.GetRevision() <= prior || len(tx.Responses) != len(r.keys) || !r.sameTarget() {
 		return false
 	}
 
@@ -213,7 +287,7 @@ func (r *registrar) monitor(ctx context.Context) {
 	defer ticker.Stop()
 
 	for {
-		if !r.sameEndpoint() {
+		if !r.sameTarget() {
 			r.admission.fail(errRegistration)
 			return
 		}
@@ -237,6 +311,30 @@ func (r *registrar) monitor(ctx context.Context) {
 	}
 }
 
+func (r *registrar) matchesSnapshot(resp *etcdclient.TxnResponse) bool {
+	if resp == nil || !resp.Succeeded || resp.Header.GetClusterId() != r.cluster ||
+		resp.Header.GetRevision() < r.revision || len(resp.Responses) != len(r.keys) || r.targetDrifted() {
+		return false
+	}
+
+	for i, want := range r.keys {
+		row := resp.Responses[i].GetResponseRange()
+		items := row.GetKvs()
+
+		if !r.consistent(row.GetHeader(), resp.Header.GetRevision()) {
+			return false
+		}
+
+		if row.GetMore() || len(items) != 1 || items[0] == nil || items[0].Version != 1 ||
+			string(items[0].Key) != want.key || string(items[0].Value) != want.value ||
+			items[0].Lease != int64(want.lease) || items[0].CreateRevision != r.revision || items[0].ModRevision != r.revision {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (r *registrar) check(ctx context.Context) bool {
 	var reads [len(r.keys)]etcdclient.Op
 
@@ -247,34 +345,20 @@ func (r *registrar) check(ctx context.Context) bool {
 	// A single snapshot prevents mixing evidence from different revisions.
 	resp, err := r.client.Txn(ctx).Then(reads[:]...).Commit()
 	if err != nil {
+		if r.targetDrifted() {
+			r.admission.fail(errRegistration)
+		}
+
 		return false
 	}
 
-	if resp == nil || !resp.Succeeded || resp.Header.GetClusterId() != r.cluster ||
-		resp.Header.GetRevision() < r.revision || len(resp.Responses) != len(r.keys) {
+	if !r.matchesSnapshot(resp) {
 		r.admission.fail(errRegistration)
 		return false
 	}
 
-	for i, want := range r.keys {
-		row := resp.Responses[i].GetResponseRange()
-		items := row.GetKvs()
-
-		if !r.consistent(row.GetHeader(), resp.Header.GetRevision()) {
-			r.admission.fail(errRegistration)
-			return false
-		}
-
-		if row.GetMore() || len(items) != 1 || items[0] == nil || items[0].Version != 1 ||
-			string(items[0].Key) != want.key || string(items[0].Value) != want.value ||
-			items[0].Lease != int64(want.lease) || items[0].CreateRevision != r.revision || items[0].ModRevision != r.revision {
-			r.admission.fail(errRegistration)
-			return false
-		}
-	}
-
 	ack, err := r.client.KeepAliveOnce(ctx, r.lease)
-	if errors.Is(err, rpctypes.ErrLeaseNotFound) || (err == nil && (ack == nil || ack.ID != r.lease ||
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) || r.targetDrifted() || (err == nil && (ack == nil || ack.ID != r.lease ||
 		ack.GetClusterId() != r.cluster || ack.TTL <= 0)) {
 		r.admission.fail(errRegistration)
 		return false

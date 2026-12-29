@@ -492,7 +492,7 @@ func TestRetirementEndpoint(t *testing.T) {
 	require.NoError(t, r.Register(t.Context(), instance))
 	require.Eventually(t, func() bool { return r.admission.Status().State == "ready" }, 3*time.Second, time.Millisecond)
 	r.stop()
-	r.endpoint = "different"
+	r.endpoints = []string{"different"}
 	require.ErrorIs(t, r.Deregister(t.Context(), instance), errRegistration)
 
 	s.mu.Lock()

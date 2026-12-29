@@ -2,19 +2,24 @@ package admission
 
 import (
 	"context"
+	"slices"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	etcdclient "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 )
 
-func (r *registrar) sameEndpoint() bool {
-	endpoints := r.client.Endpoints()
-	return len(endpoints) == 1 && endpoints[0] == r.endpoint
+func (r *registrar) sameTarget() bool {
+	if r.client == nil || len(r.endpoints) == 0 {
+		return false
+	}
+
+	return slices.Equal(r.client.Endpoints(), r.endpoints) &&
+		(r.conn == nil || r.client.ActiveConnection() == r.conn)
 }
 
 func (r *registrar) ownsLease(ctx context.Context, requireEmpty bool) bool {
-	if r.cluster == 0 || r.lease == 0 || !r.sameEndpoint() {
+	if r.cluster == 0 || r.lease == 0 || !r.sameTarget() {
 		return false
 	}
 
@@ -26,7 +31,7 @@ func (r *registrar) ownsLease(ctx context.Context, requireEmpty bool) bool {
 	ttl, err := r.client.TimeToLive(ctx, r.lease, opts...)
 
 	return err == nil && ctx.Err() == nil && ttl != nil && ttl.ID == r.lease && ttl.TTL > 0 &&
-		ttl.GetClusterId() == r.cluster && (!requireEmpty || len(ttl.Keys) == 0) && r.sameEndpoint()
+		ttl.GetClusterId() == r.cluster && (!requireEmpty || len(ttl.Keys) == 0) && r.sameTarget()
 }
 
 // Subresponses can omit header fields, but cannot contradict the transaction.
@@ -66,7 +71,7 @@ func (r *registrar) retirementTxn() *pb.TxnRequest {
 func (r *registrar) deleted(resp *pb.TxnResponse) bool {
 	rev := resp.GetHeader().GetRevision()
 	if !resp.GetSucceeded() || resp.GetHeader().GetClusterId() != r.cluster || rev <= r.revision ||
-		len(resp.Responses) != 2 {
+		len(resp.Responses) != 2 || !r.sameTarget() {
 		return false
 	}
 
@@ -87,7 +92,11 @@ func (r *registrar) release(ctx context.Context) bool {
 
 	// End each attempt at gRPC completion, before the etcd interceptor can
 	// replay a lost response. Keep the parent's cleanup budget independent.
-	conn := r.client.ActiveConnection()
+	conn := r.conn
+	if conn == nil {
+		conn = r.client.ActiveConnection()
+	}
+
 	remove, cancel := context.WithCancel(ctx)
 
 	defer cancel()
@@ -104,5 +113,5 @@ func (r *registrar) release(ctx context.Context) bool {
 	ack, err := pb.NewLeaseClient(conn).LeaseRevoke(revoke, &pb.LeaseRevokeRequest{ID: int64(r.lease)},
 		grpc.OnFinish(func(error) { stop() }))
 
-	return err == nil && ack.GetHeader().GetClusterId() == r.cluster && r.sameEndpoint() && ctx.Err() == nil
+	return err == nil && ack.GetHeader().GetClusterId() == r.cluster && r.sameTarget() && ctx.Err() == nil
 }

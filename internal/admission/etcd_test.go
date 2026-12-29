@@ -277,7 +277,7 @@ func TestDeregisterFinalMonitorCheck(t *testing.T) {
 			r, source := registrationFixture(a, func(context.Context) bool { return true })
 			client, store := registryClient(t, "")
 			client.KV = source
-			r.client, r.endpoint = client, client.Endpoints()[0]
+			r.client, r.endpoints, r.conn = client, client.Endpoints(), client.ActiveConnection()
 
 			a.Refresh(time.Now(), true)
 			require.NoError(t, a.Stop(t.Context()))

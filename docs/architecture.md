@@ -2,7 +2,18 @@
 
 `app/account/` 负责账号和认证，`app/notice/` 负责通知。修改认证流程时覆盖成功、过期与拒绝路径。
 
-`internal/admission/` 提供 `account` 与 `notice` 共享的按代准入、私有控制面排空、Kratos 生命周期保护与单 etcd 注册租约语义。各服务通过独立构造函数固定注册服务名（`account` 为 `lares.account.interface`，`notice` 为 `lares.notice.interface`），禁止互替。
+`internal/admission/` 提供 `account` 与 `notice` 共享的按代准入、私有控制面排空、Kratos 生命周期保护与 etcd 注册租约语义（兼容既有单地址并支持同集群多地址高可用注册）。各服务通过独立构造函数固定注册服务名（`account` 为 `lares.account.interface`，`notice` 为 `lares.notice.interface`），禁止互替。
+
+## 多地址 etcd 注册约定
+
+- **适用范围与配置复用**：`account` 与 `notice` 复用现有 YAML `etcd.endpoints` 数组，仅扩展至同一受信、地址全寿命稳定的 etcd 集群，不新增配置模板字段，不涉及跨集群、副本扩缩或切流。
+- **单地址兼容与显式集群 ID（`PANTHEON_ETCD_CLUSTER_ID`）**：
+  - 未设置 `PANTHEON_ETCD_CLUSTER_ID` 时，仅允许单个非空地址（保留本地回环/测试单地址兼容）；多地址未设置该环境变量一律拒绝。
+  - 显式设置 `PANTHEON_ETCD_CLUSTER_ID` 时（含显式空值均按非法拒绝），必须为无前导零的正十进制 `uint64`，`etcd.endpoints` 须为 `1..16` 个去重且符合规范的 `host:port`（全局单播非 IPv4-in-IPv6 无 zone IP 或小写 RFC-1123 域名，拒绝 `localhost`、回环、未指定地址、带协议前缀或非法端口；即使仅配置单个地址也执行同等语法校验）。
+- **启动前全量探活与运行期防漂移**：注册前在 `Grant` 与任何写入前按有界超时（单端点 3s）对全部配置端点执行 `Status`，确认所有端点返回同一 `ClusterId` 后才固定端点列表与 gRPC 连接；若任一端点不可达、超时或集群不一致，零 `Grant`、零写入并立即失败。运行期与退出期在 `Grant`、注册 `Txn`、监控快照 `Txn`、`KeepAliveOnce`、`TimeToLive`、退租 `Txn` 及 `LeaseRevoke` 全程校验 `ClusterId` 与端点/连接未漂移，并保持禁止盲重试（`MaxUnaryRetries: 1`、`grpc.WithDisableRetry()` 及退租/撤租 `grpc.OnFinish` 取消）。
+- **单点故障切换与失权边界**：同一集群单端点失效时，由原生 `go.etcd.io/etcd/client/v3` 自动沿剩余端点续约同一租约，不重新 `Grant`、不重新注册；若发生端点列表漂移、租约丢失或注册/槽位/pending 键被篡改，准入立即永久转入 `failed` 并禁止退租删除。
+- **回退单地址前提**：从多地址回退至单地址前，必须先通过控制面完成排空、完成控制器对账并确认旧租约与 `/pantheon-local/pending/<node>` 已清理，再以单地址配置重启（若回退至本地回环单地址须取消设置 `PANTHEON_ETCD_CLUSTER_ID`）。
+- **离线验证入口**：`cmd/laresregistry`（独立命令 `lares-registry`，可用 `go run ./cmd/laresregistry` 执行，不接受任何参数）通过真实原生 `etcd/client/v3` 连接双回环 TCP gRPC 模拟 etcd 节点，离线验证目标解析边界、混集群零写入及 `account`/`notice` 单点失效同租约存活与干净退租；成功仅向 `stdout` 输出单行 `LARES_REGISTRY_OK`。
 
 ## notice 运行与路由约定
 
