@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"testing"
@@ -40,6 +41,20 @@ func captureAccountInstance(t *testing.T, a *Admission, service string) *registr
 	return capture.instance
 }
 
+func unusedLoopbackAddr(t *testing.T) string {
+	t.Helper()
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	return addr
+}
+
 func TestAccountRegistrationAdapterContract(t *testing.T) {
 	t.Parallel()
 
@@ -58,7 +73,7 @@ func TestAccountRegistrationAdapterContract(t *testing.T) {
 
 	// Account admission must permanently reject notice service registration without invoking dependencies.
 	noticeInst := captureAccountInstance(t, a, "lares.notice.interface")
-	rr, cleanup, err := admission.NewRegistrar([]string{"127.0.0.1:2379"}, "", "", func(context.Context) bool {
+	rr, cleanup, err := admission.NewRegistrar([]string{unusedLoopbackAddr(t)}, "", "", func(context.Context) bool {
 		t.Error("cross-service registration reached dependency check")
 		return false
 	}, a.Admission)
@@ -91,7 +106,7 @@ func TestAccountNewRegistrarConfigValidation(t *testing.T) {
 	}
 
 	rr, cleanup, err := NewRegistrar(&conf.Registry{
-		Etcd: &conf.Etcd{Endpoints: []string{"127.0.0.1:2379"}, Username: "u", Password: "p"},
+		Etcd: &conf.Etcd{Endpoints: []string{unusedLoopbackAddr(t)}},
 	}, nil, NewAdmission())
 	require.NoError(t, err)
 	require.NotNil(t, rr)

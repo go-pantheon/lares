@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net"
 	"os"
 	"testing"
 
@@ -8,6 +9,20 @@ import (
 	"github.com/go-pantheon/lares/internal/admission"
 	"github.com/stretchr/testify/require"
 )
+
+func unusedLoopbackAddr(t *testing.T) string {
+	t.Helper()
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	return addr
+}
 
 func TestNoticeNewRegistrarConfigValidation(t *testing.T) {
 	t.Parallel()
@@ -30,7 +45,7 @@ func TestNoticeNewRegistrarConfigValidation(t *testing.T) {
 	}
 
 	rr, cleanup, err := NewRegistrar(&conf.Registry{
-		Etcd: &conf.Etcd{Endpoints: []string{"127.0.0.1:2379"}, Username: "u", Password: "p"},
+		Etcd: &conf.Etcd{Endpoints: []string{unusedLoopbackAddr(t)}},
 	}, nil, admission.NewNotice())
 	require.NoError(t, err)
 	require.NotNil(t, rr)
