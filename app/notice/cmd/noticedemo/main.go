@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -35,9 +37,12 @@ const (
 	demoNoticeTitle     = "维护公告"
 	demoPayloadMarker   = "synthetic-notice-payload-marker"
 	demoQueryMarker     = "synthetic-notice-query-marker"
+	demoClientMarker    = "synthetic-notice-client-marker"
 	demoHTTPRawMarker   = "synthetic-http-raw-error-marker"
+	demoStoreErrMarker  = "synthetic-notice-store-error-marker"
 	demoHTTPPanicMarker = "synthetic-http-panic-error-marker"
 	demoAdminRawMarker  = "synthetic-grpc-raw-error-marker"
+	noticeLogModule     = "notice/interface/v1/notice"
 )
 
 func main() {
@@ -88,6 +93,14 @@ func run(ctx context.Context, args []string, out io.Writer) (err error) {
 		return err
 	}
 
+	if err = h.verifyNoticeListObservability(ctx); err != nil {
+		return err
+	}
+
+	if _, err = fmt.Fprintln(out, "公告空表、查询失败与恢复核对通过"); err != nil {
+		return err
+	}
+
 	if err = h.verifyDrain(ctx); err != nil {
 		return err
 	}
@@ -119,9 +132,10 @@ type demoHarness struct {
 	closed     bool
 }
 
-func startHarness(ctx context.Context) (*demoHarness, error) {
+func defaultDemoNotice() *adminbiz.Notice {
 	now := time.Now()
-	repo := newMemoryRepo(&adminbiz.Notice{
+
+	return &adminbiz.Notice{
 		Id:        demoNoticeID,
 		Title:     demoNoticeTitle,
 		Content:   demoPayloadMarker,
@@ -130,10 +144,18 @@ func startHarness(ctx context.Context) (*demoHarness, error) {
 		EndTime:   now.Add(time.Hour),
 		CreatedAt: now,
 		UpdatedAt: now,
-	})
+	}
+}
+
+func startHarness(ctx context.Context) (*demoHarness, error) {
+	return startHarnessWithLevel(ctx, slog.LevelInfo)
+}
+
+func startHarnessWithLevel(ctx context.Context, level slog.Level) (*demoHarness, error) {
+	repo := newMemoryRepo(defaultDemoNotice())
 
 	logs := new(syncBuffer)
-	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: level}))
 	gate := admission.NewNotice()
 
 	httpUC := httpbiz.NewNoticeUseCase(repo, logger)
@@ -242,8 +264,14 @@ func (h *demoHarness) verifyInitialRejection(ctx context.Context) error {
 		return fmt.Errorf("未就绪 /readyz 返回 %d，预期 503", code)
 	}
 
+	offset := h.logs.len()
+
 	if err := h.expectRejected(ctx, h.httpClient); err != nil {
 		return err
+	}
+
+	if err := expectNoNoticeResult(h.logs.since(offset)); err != nil {
+		return fmt.Errorf("未就绪拒绝产生了业务结果日志：%w", err)
 	}
 
 	httpCalls, adminCalls := h.repo.callCounts()
@@ -300,24 +328,32 @@ func (h *demoHarness) verifyLogSanitization(ctx context.Context) error {
 
 	defer h.repo.setErrors(nil, nil)
 
-	statusCode, body, err := h.httpGet(ctx, h.httpClient, "/notices/v1/list?token="+demoQueryMarker)
+	offset := h.logs.len()
+
+	reply, body, err := h.getNoticeList(ctx, "/notices/v1/list?token="+demoQueryMarker)
 	if err != nil {
 		return err
 	}
 
-	if statusCode != http.StatusOK && statusCode != http.StatusInternalServerError {
-		return fmt.Errorf("HTTP 模拟存储失败返回意外状态码 %d", statusCode)
+	if reply.Code != interfacev1.NoticeListResponse_CODE_SUCCEEDED || len(reply.List) != 0 {
+		return fmt.Errorf("HTTP 模拟存储失败未保持兼容空表：code=%v len=%d", reply.Code, len(reply.List))
 	}
 
-	if err := checkSanitizedText("HTTP 存储失败响应", string(body), demoHTTPRawMarker, demoQueryMarker, demoPayloadMarker); err != nil {
+	if err := checkSanitizedText("HTTP 存储失败响应", string(body), demoHTTPRawMarker, demoQueryMarker, demoClientMarker, demoPayloadMarker); err != nil {
 		return err
+	}
+
+	if err := expectSingleNoticeResult(h.logs.since(offset), "ERROR", "store_error", "notice list failed"); err != nil {
+		return fmt.Errorf("HTTP 存储失败业务日志异常：%w", err)
 	}
 
 	h.repo.setHTTPPanic("panic: " + demoHTTPPanicMarker)
 
 	defer h.repo.setHTTPPanic("")
 
-	errStatus, errBody, err := h.httpGet(ctx, h.httpClient, "/notices/v1/list?token="+demoQueryMarker)
+	offset = h.logs.len()
+
+	errStatus, errBody, err := h.httpGetWithHeader(ctx, h.httpClient, "/notices/v1/list?token="+demoQueryMarker, demoClientMarker)
 	if err != nil {
 		return err
 	}
@@ -326,8 +362,12 @@ func (h *demoHarness) verifyLogSanitization(ctx context.Context) error {
 		return fmt.Errorf("HTTP 模拟异常恢复返回 %d，预期 500", errStatus)
 	}
 
-	if err := checkSanitizedText("HTTP 错误响应", string(errBody), demoHTTPPanicMarker, demoHTTPRawMarker, demoQueryMarker, demoPayloadMarker); err != nil {
+	if err := checkSanitizedText("HTTP 错误响应", string(errBody), demoHTTPPanicMarker, demoHTTPRawMarker, demoQueryMarker, demoClientMarker, demoPayloadMarker); err != nil {
 		return err
+	}
+
+	if err := expectNoNoticeResult(h.logs.since(offset)); err != nil {
+		return fmt.Errorf("HTTP 异常恢复产生了业务结果日志：%w", err)
 	}
 
 	_, rpcErr := h.admin.GetById(ctx, &adminv1.GetByIdRequest{Id: demoNoticeID})
@@ -343,10 +383,96 @@ func (h *demoHarness) verifyLogSanitization(ctx context.Context) error {
 		h.logs.String(),
 		demoPayloadMarker,
 		demoQueryMarker,
+		demoClientMarker,
 		demoHTTPRawMarker,
 		demoHTTPPanicMarker,
 		demoAdminRawMarker,
 	)
+}
+
+func (h *demoHarness) verifyNoticeListObservability(ctx context.Context) error {
+	defer func() {
+		h.repo.setErrors(nil, nil)
+		h.repo.setNotices(defaultDemoNotice())
+	}()
+
+	path := "/notices/v1/list?token=" + demoQueryMarker
+	forbidden := []string{demoStoreErrMarker, demoPayloadMarker, demoQueryMarker, demoClientMarker}
+
+	// 1. Normal empty table: HTTP 200, CODE_SUCCEEDED, empty list, INFO notice_result=empty.
+	h.repo.setErrors(nil, nil)
+	h.repo.setNotices()
+
+	offset := h.logs.len()
+
+	emptyReply, emptyBody, err := h.getNoticeList(ctx, path)
+	if err != nil {
+		return err
+	}
+
+	if emptyReply.Code != interfacev1.NoticeListResponse_CODE_SUCCEEDED || len(emptyReply.List) != 0 {
+		return fmt.Errorf("空表查询响应异常：code=%v len=%d", emptyReply.Code, len(emptyReply.List))
+	}
+
+	emptyLogs := h.logs.since(offset)
+	if err := expectSingleNoticeResult(emptyLogs, "INFO", "empty", ""); err != nil {
+		return fmt.Errorf("空表查询业务日志异常：%w", err)
+	}
+
+	if err := checkSanitizedText("空表查询日志", emptyLogs, forbidden...); err != nil {
+		return err
+	}
+
+	// 2. Store failure (with data present to verify error priority): identical compatible response,
+	// ERROR notice list failed + notice_result=store_error, zero leak.
+	h.repo.setNotices(defaultDemoNotice())
+	h.repo.setErrors(errors.New("store fail: "+demoStoreErrMarker), nil)
+
+	offset = h.logs.len()
+
+	errReply, errBody, err := h.getNoticeList(ctx, path)
+	if err != nil {
+		return err
+	}
+
+	if !proto.Equal(emptyReply, errReply) || string(emptyBody) != string(errBody) {
+		return errors.New("存储失败响应与正常空表兼容响应不一致")
+	}
+
+	if err := checkSanitizedText("存储失败响应", string(errBody), forbidden...); err != nil {
+		return err
+	}
+
+	errLogs := h.logs.since(offset)
+	if err := expectSingleNoticeResult(errLogs, "ERROR", "store_error", "notice list failed"); err != nil {
+		return fmt.Errorf("存储失败业务日志异常：%w", err)
+	}
+
+	if err := checkSanitizedText("存储失败日志", errLogs, forbidden...); err != nil {
+		return err
+	}
+
+	// 3. Recovery with notice data: HTTP 200 with notice item, INFO notice_result=available, zero leak.
+	h.repo.setErrors(nil, nil)
+
+	offset = h.logs.len()
+
+	availReply, _, err := h.getNoticeList(ctx, path)
+	if err != nil {
+		return err
+	}
+
+	if availReply.Code != interfacev1.NoticeListResponse_CODE_SUCCEEDED || len(availReply.List) != 1 ||
+		availReply.List[0].Title != demoNoticeTitle || availReply.List[0].Content != demoPayloadMarker {
+		return fmt.Errorf("故障恢复后公告内容异常：code=%v len=%d", availReply.Code, len(availReply.List))
+	}
+
+	availLogs := h.logs.since(offset)
+	if err := expectSingleNoticeResult(availLogs, "INFO", "available", ""); err != nil {
+		return fmt.Errorf("故障恢复业务日志异常：%w", err)
+	}
+
+	return checkSanitizedText("故障恢复日志", availLogs, forbidden...)
 }
 
 func (h *demoHarness) verifyDrain(ctx context.Context) error {
@@ -515,10 +641,36 @@ func (h *demoHarness) expectHTTPNotice(ctx context.Context, path string) error {
 	return nil
 }
 
+func (h *demoHarness) getNoticeList(ctx context.Context, path string) (*interfacev1.NoticeListResponse, []byte, error) {
+	statusCode, body, err := h.httpGetWithHeader(ctx, h.httpClient, path, demoClientMarker)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if statusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("HTTP 公告查询返回 %d，预期 200", statusCode)
+	}
+
+	var reply interfacev1.NoticeListResponse
+	if err := protojson.Unmarshal(body, &reply); err != nil {
+		return nil, nil, fmt.Errorf("解析 HTTP 公告响应失败：%w", err)
+	}
+
+	return &reply, body, nil
+}
+
 func (h *demoHarness) httpGet(ctx context.Context, client *http.Client, path string) (int, []byte, error) {
+	return h.httpGetWithHeader(ctx, client, path, "")
+}
+
+func (h *demoHarness) httpGetWithHeader(ctx context.Context, client *http.Client, path, clientMarker string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.httpAddr+path, http.NoBody)
 	if err != nil {
 		return 0, nil, err
+	}
+
+	if clientMarker != "" {
+		req.Header.Set("X-Client-Marker", clientMarker)
 	}
 
 	resp, err := client.Do(req)
@@ -534,6 +686,73 @@ func (h *demoHarness) httpGet(ctx context.Context, client *http.Client, path str
 	}
 
 	return resp.StatusCode, body, nil
+}
+
+type noticeLogEntry struct {
+	Level        string `json:"level"`
+	Msg          string `json:"msg"`
+	Module       string `json:"module"`
+	NoticeResult string `json:"notice_result"`
+}
+
+func parseNoticeResults(raw string) ([]noticeLogEntry, error) {
+	var results []noticeLogEntry
+
+	for line := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
+		if line == "" {
+			continue
+		}
+
+		var entry noticeLogEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return nil, fmt.Errorf("解析 JSON 日志失败：%w", err)
+		}
+
+		if entry.NoticeResult != "" {
+			results = append(results, entry)
+		}
+	}
+
+	return results, nil
+}
+
+func expectSingleNoticeResult(raw, wantLevel, wantResult, wantMsg string) error {
+	entries, err := parseNoticeResults(raw)
+	if err != nil {
+		return err
+	}
+
+	if len(entries) != 1 {
+		return fmt.Errorf("业务结果日志条数为 %d，预期 1", len(entries))
+	}
+
+	entry := entries[0]
+	if entry.Module != noticeLogModule || entry.Level != wantLevel || entry.NoticeResult != wantResult {
+		return fmt.Errorf("业务日志字段不符：%+v，预期 level=%s notice_result=%s", entry, wantLevel, wantResult)
+	}
+
+	if wantMsg != "" && entry.Msg != wantMsg {
+		return fmt.Errorf("业务日志消息为 %q，预期 %q", entry.Msg, wantMsg)
+	}
+
+	if wantLevel == "INFO" && entry.Msg == "notice list failed" {
+		return errors.New("正常业务日志误用失败消息")
+	}
+
+	return nil
+}
+
+func expectNoNoticeResult(raw string) error {
+	entries, err := parseNoticeResults(raw)
+	if err != nil {
+		return err
+	}
+
+	if len(entries) != 0 {
+		return fmt.Errorf("非业务路径意外输出 %d 条 notice_result 日志", len(entries))
+	}
+
+	return nil
 }
 
 func readyStatus(gate *admission.Admission) int {

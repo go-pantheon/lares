@@ -8,6 +8,13 @@ import (
 	v1 "github.com/go-pantheon/lares/gen/api/server/notice/interface/notice/v1"
 )
 
+const (
+	noticeResultAttr      = "notice_result"
+	noticeResultEmpty     = "empty"
+	noticeResultStoreErr  = "store_error"
+	noticeResultAvailable = "available"
+)
+
 type NoticeInterface struct {
 	v1.UnimplementedNoticeInterfaceServer
 
@@ -35,19 +42,27 @@ func (s *NoticeInterface) NoticeList(ctx context.Context, _ *v1.NoticeListReques
 	list, err := s.uc.NoticeList(ctx)
 	if err != nil {
 		if s.log != nil {
-			s.log.ErrorContext(ctx, "notice list failed")
+			s.log.ErrorContext(ctx, "notice list failed", noticeResultAttr, noticeResultStoreErr)
 		}
 
 		return reply, nil
 	}
 
 	if len(list) == 0 {
+		if s.log != nil {
+			s.log.InfoContext(ctx, "notice list", noticeResultAttr, noticeResultEmpty)
+		}
+
 		return reply, nil
 	}
 
 	reply.List = make([]*v1.Notice, 0, len(list))
 	for _, v := range list {
 		reply.List = append(reply.List, po2dto(v))
+	}
+
+	if s.log != nil {
+		s.log.InfoContext(ctx, "notice list", noticeResultAttr, noticeResultAvailable)
 	}
 
 	return reply, nil

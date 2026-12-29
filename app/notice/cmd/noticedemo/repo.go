@@ -85,6 +85,26 @@ func (r *memoryRepo) callCounts() (httpCalls, adminCalls int) {
 	return r.httpCalls, r.adminCalls
 }
 
+func (r *memoryRepo) setNotices(items ...*adminbiz.Notice) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.notices = make([]*adminbiz.Notice, 0, len(items))
+
+	for _, item := range items {
+		cp := *item
+		if cp.Id <= 0 {
+			cp.Id = r.nextID
+		}
+
+		if cp.Id >= r.nextID {
+			r.nextID = cp.Id + 1
+		}
+
+		r.notices = append(r.notices, &cp)
+	}
+}
+
 func (r *memoryRepo) setErrors(httpErr, adminErr error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -296,6 +316,25 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 
 	return b.buf.String()
+}
+
+func (b *syncBuffer) len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Len()
+}
+
+func (b *syncBuffer) since(offset int) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	raw := b.buf.String()
+	if offset < 0 || offset >= len(raw) {
+		return ""
+	}
+
+	return raw[offset:]
 }
 
 type statusRecorder struct {
