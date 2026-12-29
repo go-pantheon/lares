@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,6 +92,25 @@ func TestConfigTemplateScans(t *testing.T) {
 	require.Equal(t, []string{"localhost:2379"}, rc.Etcd.Endpoints)
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
 func TestLoadConfigRestoresDefaultLogger(t *testing.T) {
 	t.Parallel()
 
@@ -104,9 +124,9 @@ func TestLoadConfigRestoresDefaultLogger(t *testing.T) {
 			require.Same(t, initial, slog.Default())
 			slog.Error("initial-logger-restored")
 		case "custom":
-			var buf bytes.Buffer
+			buf := &syncBuffer{}
 
-			custom := slog.New(slog.NewTextHandler(&buf, nil))
+			custom := slog.New(slog.NewTextHandler(buf, nil))
 			slog.SetDefault(custom)
 
 			tmplDir, err := filepath.Abs("../../configs.tmpl")
