@@ -75,17 +75,25 @@ const (
 		  AND etc.typbasetype <> 0
 	), extra_col_effective AS (
 		SELECT ec.attnum,
-		       (ec.attnotnull OR COALESCE((
-		           SELECT bool_or(c.typnotnull OR EXISTS (
-		               SELECT 1
-		               FROM pg_catalog.pg_constraint dc
-		               WHERE dc.contypid = c.type_oid
-		                 AND dc.contype = 'n'
-		           ))
-		           FROM extra_type_chain c
-		           WHERE c.attnum = ec.attnum
-		             AND c.typtype = 'd'
-		       ), false)) AS effective_not_null,
+		       (ec.attnotnull
+		        OR EXISTS (
+		            SELECT 1
+		            FROM pg_catalog.pg_constraint tc
+		            WHERE tc.conrelid = $1::oid
+		              AND tc.contype = 'c'
+		              AND ec.attnum = ANY(tc.conkey)
+		        )
+		        OR COALESCE((
+		            SELECT bool_or(c.typnotnull OR EXISTS (
+		                SELECT 1
+		                FROM pg_catalog.pg_constraint dc
+		                WHERE dc.contypid = c.type_oid
+		                  AND dc.contype IN ('n', 'c')
+		            ))
+		            FROM extra_type_chain c
+		            WHERE c.attnum = ec.attnum
+		              AND c.typtype = 'd'
+		        ), false)) AS effective_not_null,
 		       CASE
 		           WHEN ec.atthasdef THEN ec.col_default
 		           ELSE (

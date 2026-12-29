@@ -854,6 +854,47 @@ func TestNoticeSchemaLifecycleAndRestrictedRepos(t *testing.T) {
 				checkSQL:  "SELECT title FROM public.notices",
 				wantValue: "extra-nested-null",
 			},
+			{
+				name: "extra_domain_check_without_default",
+				setupSQL: `
+					CREATE DOMAIN public.reqcheck AS TEXT CHECK (VALUE IS NOT NULL);
+					CREATE TABLE public.notices (
+						id BIGSERIAL PRIMARY KEY,
+						title TEXT NOT NULL,
+						content TEXT NOT NULL,
+						sort BIGINT NOT NULL DEFAULT 0,
+						start_time TIMESTAMPTZ NOT NULL,
+						end_time TIMESTAMPTZ NOT NULL,
+						created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						extra_dom_check public.reqcheck
+					);
+					INSERT INTO public.notices (title, content, start_time, end_time, extra_dom_check)
+					VALUES ('extra-dom-check', 'body', NOW(), NOW(), 'must-keep');
+				`,
+				checkSQL:  "SELECT title FROM public.notices",
+				wantValue: "extra-dom-check",
+			},
+			{
+				name: "extra_column_check_without_default",
+				setupSQL: `
+					CREATE TABLE public.notices (
+						id BIGSERIAL PRIMARY KEY,
+						title TEXT NOT NULL,
+						content TEXT NOT NULL,
+						sort BIGINT NOT NULL DEFAULT 0,
+						start_time TIMESTAMPTZ NOT NULL,
+						end_time TIMESTAMPTZ NOT NULL,
+						created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+						extra_col_check TEXT CHECK (extra_col_check IS NOT NULL)
+					);
+					INSERT INTO public.notices (title, content, start_time, end_time, extra_col_check)
+					VALUES ('extra-col-check', 'body', NOW(), NOW(), 'must-keep');
+				`,
+				checkSQL:  "SELECT title FROM public.notices",
+				wantValue: "extra-col-check",
+			},
 		}
 
 		for i, tc := range cases {
@@ -1069,5 +1110,49 @@ func TestNoticeSchemaLifecycleAndRestrictedRepos(t *testing.T) {
 		require.Equal(t, "NULL", gotDom)
 		require.Equal(t, "col-default", gotNested)
 		require.Equal(t, "inherited-default", gotInherited)
+
+		// Extra columns constrained by a domain CHECK or column CHECK without a default
+		// are conservatively rejected and recover once a usable non-null default is added.
+		_, err = superConn.Exec(ctx, `
+			CREATE DOMAIN public.reqcheck AS TEXT CHECK (VALUE IS NOT NULL);
+			ALTER TABLE public.notices ADD COLUMN extra_dom_check public.reqcheck DEFAULT 'backfill';
+			ALTER TABLE public.notices ALTER COLUMN extra_dom_check DROP DEFAULT;
+			ALTER TABLE public.notices ADD COLUMN extra_col_check TEXT CHECK (extra_col_check IS NOT NULL) DEFAULT 'backfill';
+			ALTER TABLE public.notices ALTER COLUMN extra_col_check DROP DEFAULT;
+		`)
+		require.NoError(t, err)
+		require.Error(t, data.InitNoticeSchema(ctx, initConn))
+		require.Error(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		// Restoring only the domain CHECK default still fails because extra_col_check has no default.
+		_, err = superConn.Exec(ctx, "ALTER DOMAIN public.reqcheck SET DEFAULT 'dom-check-default'")
+		require.NoError(t, err)
+		require.Error(t, data.InitNoticeSchema(ctx, initConn))
+		require.Error(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		// Restoring extra_col_check default recovers init, verify, and real restricted-role CRUD.
+		_, err = superConn.Exec(ctx, "ALTER TABLE public.notices ALTER COLUMN extra_col_check SET DEFAULT 'col-check-default'")
+		require.NoError(t, err)
+		require.NoError(t, data.InitNoticeSchema(ctx, initConn))
+		require.NoError(t, data.VerifyNoticeSchema(ctx, appConn))
+
+		third := &adminbiz.Notice{
+			Title:     "check-default-insert",
+			Content:   "body3",
+			Sort:      3,
+			StartTime: now.Add(-time.Hour),
+			EndTime:   now.Add(time.Hour),
+		}
+		require.NoError(t, adminRepo.Insert(ctx, third))
+
+		var gotDomCheck, gotColCheck string
+
+		require.NoError(t, superConn.QueryRow(
+			ctx,
+			"SELECT extra_dom_check, extra_col_check FROM public.notices WHERE id = $1",
+			third.Id,
+		).Scan(&gotDomCheck, &gotColCheck))
+		require.Equal(t, "dom-check-default", gotDomCheck)
+		require.Equal(t, "col-check-default", gotColCheck)
 	})
 }
