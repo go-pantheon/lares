@@ -37,12 +37,14 @@ import (
 )
 
 const (
-	demoGameID   = int64(17)
-	demoZone     = uint8(1)
-	demoColor    = "blue"
-	demoUsername = "siduser73"
-	demoPassword = "sidpassword73"
-	aesKeyLen    = 32
+	demoGameID     = int64(17)
+	demoZone       = uint8(1)
+	demoColor      = "blue"
+	demoUsername   = "siduser73"
+	demoPassword   = "sidpassword73"
+	aesKeyLen      = 32
+	multiSIDFirst  = ifacev1.ServerID(1)
+	multiSIDSecond = ifacev1.ServerID(7)
 )
 
 type sidOutput struct {
@@ -72,6 +74,14 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+type sharedDemoEnv struct {
+	uid    int64
+	repo   *memoryRepo
+	uc     *biz.AccountUseCase
+	logs   *syncBuffer
+	logger *slog.Logger
+}
+
 type demoHarness struct {
 	sid        int64
 	uid        int64
@@ -91,11 +101,22 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (err error) {
-	if len(args) != 1 || args[0] != "--sid" {
+func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) != 1 {
 		return errors.New("invalid arguments")
 	}
 
+	switch args[0] {
+	case "--sid":
+		return runSID(ctx, in, out)
+	case "--multi-sid":
+		return runMultiSID(ctx, in, out)
+	default:
+		return errors.New("invalid arguments")
+	}
+}
+
+func runSID(ctx context.Context, in io.Reader, out io.Writer) (err error) {
 	sid, err := ifacev1.ResolveSIDFromEnv()
 	if err != nil {
 		return err
@@ -126,12 +147,70 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (err e
 		return err
 	}
 
-	payload, err := json.Marshal(result)
+	return writeSIDOutputs(out, result)
+}
+
+func runMultiSID(ctx context.Context, in io.Reader, out io.Writer) (err error) {
+	if _, present := os.LookupEnv(ifacev1.EnvSID); present {
+		return errors.New("PANTHEON_SID is forbidden with --multi-sid")
+	}
+
+	tokenKey, err := readAESKeyLine(in)
 	if err != nil {
 		return err
 	}
 
-	_, err = out.Write(append(payload, '\n'))
+	logState := startup.SilenceLogs()
+	defer logState.Restore()
+
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	shared, err := newSharedDemoEnv(tokenKey)
+	if err != nil {
+		return err
+	}
+
+	h1, err := startEndpoint(ctx, shared, multiSIDFirst)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		err = errors.Join(err, h1.close())
+	}()
+
+	h7, err := startEndpoint(ctx, shared, multiSIDSecond)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		err = errors.Join(err, h7.close())
+	}()
+
+	results, err := executeMultiSIDFlow(ctx, shared, tokenKey, h1, h7)
+	if err != nil {
+		return err
+	}
+
+	return writeSIDOutputs(out, results[0], results[1])
+}
+
+func writeSIDOutputs(out io.Writer, results ...sidOutput) error {
+	var buf bytes.Buffer
+
+	for _, result := range results {
+		payload, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+
+		buf.Write(payload)
+		buf.WriteByte('\n')
+	}
+
+	_, err := out.Write(buf.Bytes())
 
 	return err
 }
@@ -169,7 +248,7 @@ func randomASCIIKey32() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func startHarness(ctx context.Context, sid ifacev1.ServerID, tokenKey string) (*demoHarness, error) {
+func newSharedDemoEnv(tokenKey string) (*sharedDemoEnv, error) {
 	uid, err := xid.BuildUID(demoGameID, demoZone)
 	if err != nil {
 		return nil, err
@@ -209,7 +288,17 @@ func startHarness(ctx context.Context, sid ifacev1.ServerID, tokenKey string) (*
 		return nil, err
 	}
 
-	iface, err := ifacev1.NewAccountInterfaceWithScope(logger, uc, sid, ifacev1.AuthorizedColor(demoColor))
+	return &sharedDemoEnv{
+		uid:    uid,
+		repo:   repo,
+		uc:     uc,
+		logs:   logs,
+		logger: logger,
+	}, nil
+}
+
+func newHTTPServerForSID(shared *sharedDemoEnv, sid ifacev1.ServerID) (*khttp.Server, error) {
+	iface, err := ifacev1.NewAccountInterfaceWithScope(shared.logger, shared.uc, sid, ifacev1.AuthorizedColor(demoColor))
 	if err != nil {
 		return nil, err
 	}
@@ -233,11 +322,20 @@ func startHarness(ctx context.Context, sid ifacev1.ServerID, tokenKey string) (*
 				Timeout: durationpb.New(5 * time.Second),
 			},
 		},
-		logger,
+		shared.logger,
 		iface,
 		nil,
 		adm,
 	)
+
+	return hs, nil
+}
+
+func startEndpoint(ctx context.Context, shared *sharedDemoEnv, sid ifacev1.ServerID) (*demoHarness, error) {
+	hs, err := newHTTPServerForSID(shared, sid)
+	if err != nil {
+		return nil, err
+	}
 
 	ep, err := hs.Endpoint()
 	if err != nil {
@@ -246,9 +344,9 @@ func startHarness(ctx context.Context, sid ifacev1.ServerID, tokenKey string) (*
 
 	h := &demoHarness{
 		sid:     int64(sid),
-		uid:     uid,
-		repo:    repo,
-		logs:    logs,
+		uid:     shared.uid,
+		repo:    shared.repo,
+		logs:    shared.logs,
 		hs:      hs,
 		baseURL: ep.String(),
 		httpClient: &http.Client{
@@ -263,6 +361,15 @@ func startHarness(ctx context.Context, sid ifacev1.ServerID, tokenKey string) (*
 	}()
 
 	return h, nil
+}
+
+func startHarness(ctx context.Context, sid ifacev1.ServerID, tokenKey string) (*demoHarness, error) {
+	shared, err := newSharedDemoEnv(tokenKey)
+	if err != nil {
+		return nil, err
+	}
+
+	return startEndpoint(ctx, shared, sid)
 }
 
 func (h *demoHarness) close() error {
@@ -384,7 +491,7 @@ func (h *demoHarness) badSIDHeaders() [][]string {
 	wrongSID := int64(1)
 
 	if h.sid == 1 {
-		wrongSID = 2
+		wrongSID = int64(multiSIDSecond)
 	}
 
 	wrongText := strconv.FormatInt(wrongSID, 10)
@@ -411,12 +518,7 @@ func (h *demoHarness) postAccepted(ctx context.Context, path string, req, resp p
 	return protojson.Unmarshal(body, resp)
 }
 
-func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidOutput, error) {
-	cipher, err := aes.NewAESCipher([]byte(tokenKey))
-	if err != nil {
-		return sidOutput{}, err
-	}
-
+func (h *demoHarness) registerOnce(ctx context.Context, cipher *aes.Cipher) ([]string, error) {
 	sidText := strconv.FormatInt(h.sid, 10)
 	badHeaders := h.badSIDHeaders()
 
@@ -426,7 +528,7 @@ func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidO
 		Color:    demoColor,
 	}
 	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/username/register", regReq, badHeaders); err != nil {
-		return sidOutput{}, err
+		return nil, err
 	}
 
 	wrongColorReg := &interfacev1.UsernameRegisterRequest{
@@ -435,21 +537,34 @@ func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidO
 		Color:    "green",
 	}
 	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/username/register", wrongColorReg, [][]string{{sidText}}); err != nil {
-		return sidOutput{}, err
+		return nil, err
 	}
 
 	var regResp interfacev1.UsernameRegisterResponse
 	if err := h.postAccepted(ctx, "/accounts/v1/username/register", regReq, &regResp, sidText); err != nil {
-		return sidOutput{}, err
+		return nil, err
 	}
 
-	if !regResp.GetInfo().GetRegister() {
-		return sidOutput{}, errors.New("expected register=true")
+	regInfo := regResp.GetInfo()
+	if regInfo == nil || !regInfo.GetRegister() {
+		return nil, errors.New("expected register=true")
 	}
 
-	if err := h.verifyIssuedToken(cipher, regResp.GetInfo().GetToken()); err != nil {
-		return sidOutput{}, err
+	decodedUID, err := xid.DecodeID(regInfo.GetAccountId())
+	if err != nil || decodedUID != h.uid {
+		return nil, errors.New("decoded register account id mismatch")
 	}
+
+	if err := h.verifyIssuedToken(cipher, regInfo.GetToken()); err != nil {
+		return nil, err
+	}
+
+	return []string{regInfo.GetToken(), regInfo.GetSession()}, nil
+}
+
+func (h *demoHarness) loginAndReissue(ctx context.Context, cipher *aes.Cipher) (sidOutput, []string, error) {
+	sidText := strconv.FormatInt(h.sid, 10)
+	badHeaders := h.badSIDHeaders()
 
 	loginReq := &interfacev1.UsernameLoginRequest{
 		Username: demoUsername,
@@ -457,28 +572,36 @@ func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidO
 		Color:    demoColor,
 	}
 	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/username/login", loginReq, badHeaders); err != nil {
-		return sidOutput{}, err
+		return sidOutput{}, nil, err
+	}
+
+	wrongColorLogin := &interfacev1.UsernameLoginRequest{
+		Username: demoUsername,
+		Password: demoPassword,
+		Color:    "green",
+	}
+	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/username/login", wrongColorLogin, [][]string{{sidText}}); err != nil {
+		return sidOutput{}, nil, err
 	}
 
 	var loginResp interfacev1.UsernameLoginResponse
 	if err := h.postAccepted(ctx, "/accounts/v1/username/login", loginReq, &loginResp, sidText); err != nil {
-		return sidOutput{}, err
+		return sidOutput{}, nil, err
 	}
 
 	loginInfo := loginResp.GetInfo()
-
 	if loginInfo == nil || loginInfo.GetRegister() {
-		return sidOutput{}, errors.New("unexpected login response")
+		return sidOutput{}, nil, errors.New("unexpected login response")
 	}
 
 	decodedUID, err := xid.DecodeID(loginInfo.GetAccountId())
 	if err != nil || decodedUID != h.uid {
-		return sidOutput{}, errors.New("decoded account id mismatch")
+		return sidOutput{}, nil, errors.New("decoded account id mismatch")
 	}
 
 	loginToken := loginInfo.GetToken()
 	if err := h.verifyIssuedToken(cipher, loginToken); err != nil {
-		return sidOutput{}, err
+		return sidOutput{}, nil, err
 	}
 
 	tokenReq := &interfacev1.TokenRequest{
@@ -487,7 +610,7 @@ func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidO
 		Color:     demoColor,
 	}
 	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/token", tokenReq, badHeaders); err != nil {
-		return sidOutput{}, err
+		return sidOutput{}, nil, err
 	}
 
 	wrongColorTok := &interfacev1.TokenRequest{
@@ -496,35 +619,143 @@ func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidO
 		Color:     "green",
 	}
 	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/token", wrongColorTok, [][]string{{sidText}}); err != nil {
-		return sidOutput{}, err
+		return sidOutput{}, nil, err
 	}
 
 	var tokenResp interfacev1.TokenResponse
 	if err := h.postAccepted(ctx, "/accounts/v1/token", tokenReq, &tokenResp, sidText); err != nil {
-		return sidOutput{}, err
+		return sidOutput{}, nil, err
 	}
 
 	reissuedToken := tokenResp.GetToken()
 	if reissuedToken == "" || reissuedToken == loginToken {
-		return sidOutput{}, errors.New("reissued token invalid")
+		return sidOutput{}, nil, errors.New("reissued token invalid")
 	}
 
 	if err := h.verifyIssuedToken(cipher, reissuedToken); err != nil {
-		return sidOutput{}, err
+		return sidOutput{}, nil, err
 	}
 
-	logDump := h.logs.String()
-	for _, secret := range []string{tokenKey, demoPassword, loginInfo.GetSession(), tokenResp.GetSession(), loginToken, reissuedToken} {
-		if secret != "" && strings.Contains(logDump, secret) {
-			return sidOutput{}, errors.New("secret leaked into HTTP logs")
-		}
-	}
-
-	return sidOutput{
+	out := sidOutput{
 		UID:           h.uid,
 		Color:         demoColor,
 		SID:           h.sid,
 		LoginToken:    loginToken,
 		ReissuedToken: reissuedToken,
-	}, nil
+	}
+
+	secrets := []string{
+		loginInfo.GetSession(),
+		tokenResp.GetSession(),
+		loginToken,
+		reissuedToken,
+	}
+
+	return out, secrets, nil
+}
+
+func verifyNoSecretLeaks(logDump string, secrets []string) error {
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(logDump, secret) {
+			return errors.New("secret leaked into HTTP logs")
+		}
+	}
+
+	return nil
+}
+
+func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidOutput, error) {
+	cipher, err := aes.NewAESCipher([]byte(tokenKey))
+	if err != nil {
+		return sidOutput{}, err
+	}
+
+	regSecrets, err := h.registerOnce(ctx, cipher)
+	if err != nil {
+		return sidOutput{}, err
+	}
+
+	out, loginSecrets, err := h.loginAndReissue(ctx, cipher)
+	if err != nil {
+		return sidOutput{}, err
+	}
+
+	creates, _ := h.repo.counts()
+	if creates != 1 {
+		return sidOutput{}, errors.New("unexpected account create count")
+	}
+
+	secrets := make([]string, 0, 2+len(regSecrets)+len(loginSecrets))
+	secrets = append(secrets, tokenKey, demoPassword)
+	secrets = append(secrets, regSecrets...)
+	secrets = append(secrets, loginSecrets...)
+
+	if err := verifyNoSecretLeaks(h.logs.String(), secrets); err != nil {
+		return sidOutput{}, err
+	}
+
+	return out, nil
+}
+
+func executeMultiSIDFlow(ctx context.Context, shared *sharedDemoEnv, tokenKey string, h1, h7 *demoHarness) ([2]sidOutput, error) {
+	if shared == nil || h1 == nil || h7 == nil || h1.repo != shared.repo || h7.repo != shared.repo {
+		return [2]sidOutput{}, errors.New("multi-sid requires shared repository")
+	}
+
+	if h1.sid != int64(multiSIDFirst) || h7.sid != int64(multiSIDSecond) {
+		return [2]sidOutput{}, errors.New("unexpected multi-sid target order")
+	}
+
+	cipher, err := aes.NewAESCipher([]byte(tokenKey))
+	if err != nil {
+		return [2]sidOutput{}, err
+	}
+
+	regSecrets, err := h1.registerOnce(ctx, cipher)
+	if err != nil {
+		return [2]sidOutput{}, err
+	}
+
+	out1, secrets1, err := h1.loginAndReissue(ctx, cipher)
+	if err != nil {
+		return [2]sidOutput{}, err
+	}
+
+	out7, secrets7, err := h7.loginAndReissue(ctx, cipher)
+	if err != nil {
+		return [2]sidOutput{}, err
+	}
+
+	creates, _ := shared.repo.counts()
+	if creates != 1 {
+		return [2]sidOutput{}, errors.New("multi-sid must register shared account exactly once")
+	}
+
+	if out1.UID != shared.uid || out7.UID != shared.uid ||
+		out1.Color != demoColor || out7.Color != demoColor ||
+		out1.SID != int64(multiSIDFirst) || out7.SID != int64(multiSIDSecond) {
+		return [2]sidOutput{}, errors.New("multi-sid output metadata mismatch")
+	}
+
+	seenTokens := map[string]struct{}{
+		out1.LoginToken:    {},
+		out1.ReissuedToken: {},
+		out7.LoginToken:    {},
+		out7.ReissuedToken: {},
+	}
+	if len(seenTokens) != 4 {
+		return [2]sidOutput{}, errors.New("multi-sid tokens must be distinct")
+	}
+
+	secrets := make([]string, 0, 2+len(regSecrets)+len(secrets1)+len(secrets7))
+	secrets = append(secrets, tokenKey, demoPassword)
+	secrets = append(secrets, regSecrets...)
+	secrets = append(secrets, secrets1...)
+	secrets = append(secrets, secrets7...)
+
+	if err := verifyNoSecretLeaks(shared.logs.String(), secrets); err != nil {
+		return [2]sidOutput{}, err
+	}
+
+	return [2]sidOutput{out1, out7}, nil
 }
