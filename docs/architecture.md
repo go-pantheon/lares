@@ -4,6 +4,12 @@
 
 `internal/admission/` 提供 `account` 与 `notice` 共享的按代准入、私有控制面排空、Kratos 生命周期保护与 etcd 注册租约语义（兼容既有单地址并支持同集群多地址高可用注册）。各服务通过独立构造函数固定注册服务名（`account` 为 `lares.account.interface`，`notice` 为 `lares.notice.interface`），禁止互替。
 
+## account 配置模板与运行约定
+
+- **端口与注册契约**：独立健康检查监听 `0.0.0.0:8000`（提供 `/readyz`，不写入 etcd 发现端点）；业务 HTTP 监听 `${POD_IP}:8100`，业务 gRPC 监听 `${POD_IP}:9100`（`POD_IP` 须为非未指定、非 IPv4-in-IPv6 且无 zone 的规范 IP，与 `internal/admission` 注册校验一致，不再使用旧 `8001`/`9001`）。
+- **跟踪模板与必需配置**：`app/account/configs.tmpl/` 维护 `config.yaml`、`registry.yaml` 与 `secret.yaml` 三份跟踪模板，与 `app/account/internal/conf/conf.proto` 严格对齐——补齐 `server.health`、`label.zone`、`data.redis.cluster` 及 Redis 超时默认值，移除未被读取的 `data.postgresql.dial_timeout`，并将 `platform` 段修正为合法 Kratos 字符串占位符（`apple.aud_app`/`aud_web` 等；`DEV` 下可留空，非 `DEV` 须提供真实平台凭据）。外部连接与凭据（`PANTHEON_NODE`、`PANTHEON_POD_IP`、`PANTHEON_POSTGRES_SOURCE`、`PANTHEON_POSTGRES_DATABASE`、`PANTHEON_REDIS_ADDR` 及 `token_key`/`session_key`/`platform_key` 三个 16/24/32 字节 AES 密钥）由开发者自行提供，不内置于模板。
+- **启动校验与 `init` 隔离**：`app/account/cmd/server/main.go` 保持既有运行期校验语义、日志行为与 `PANTHEON_SCHEMA_MODE=init` 一次性建表 Job 分支不变。默认 `verify` 启动复用既有 `run`/`serve`（校验 `label`/`data`/`server.http`/`server.grpc`/`server.health`/`log`/`trace`/`platform`）、`security.Init`（校验三个 AES 密钥长度）、`data.NewData`（校验 PostgreSQL/Redis 配置）与 `internal/admission`（校验 `etcd.endpoints`、固定服务名 `lares.account.interface`、合法 `node` 及可注册 `8100`/`9100` 地址），缺项或非法配置在启动/注册阶段拒绝且不泄露凭据。每个 `account` 实例须独占私有 `/run/pantheon/control`（`0700`，`ops.sock` `0600`）。
+
 ## 多地址 etcd 注册约定
 
 - **适用范围与配置复用**：`account` 与 `notice` 复用现有 YAML `etcd.endpoints` 数组，仅扩展至同一受信、地址全寿命稳定的 etcd 集群，不新增配置模板字段，不涉及跨集群、副本扩缩或切流。

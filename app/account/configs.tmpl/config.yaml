@@ -1,50 +1,70 @@
+# Account 服务配置模板（固定注册服务名：lares.account.interface）。
+#
+# 控制目录与部署要求：
+# - 每个 account 实例必须独占私有的 /run/pantheon/control 目录（权限 0700，socket /run/pantheon/control/ops.sock 权限 0600），
+#   严禁与 notice 或其他 account 实例共用同一控制目录。
+# - 健康检查独立监听 8000 端口（提供 /readyz，不写入 etcd 发现端点）；业务入口固定监听 HTTP 8100 与 gRPC 9100，
+#   且注册到 etcd 的业务地址须为非未指定 IP（须通过 PANTHEON_POD_IP 提供，如本机调试 127.0.0.1 或集群 Pod IP）。
+# - 开发者须自行提供外部依赖连接与凭据（PANTHEON_NODE、PANTHEON_POD_IP、PANTHEON_POSTGRES_SOURCE、
+#   PANTHEON_POSTGRES_DATABASE、PANTHEON_REDIS_ADDR，以及 secret.yaml 对应的三个 AES 密钥）；缺项或不可注册地址将在启动/注册阶段被拒绝。
+#
+# 旧模板迁移说明：
+# - 补充 server.health（0.0.0.0:8000）、label.zone（须与已初始化的 public.accounts 区号一致，范围 0..255）及 data.redis.cluster。
+# - 将业务监听地址由 0.0.0.0:8001 / 0.0.0.0:9001 迁移为符合正式注册契约的 ${POD_IP}:8100 / ${POD_IP}:9100。
+# - 移除未被 tracepg.NewDB 读取的 data.postgresql.dial_timeout，并为 Redis 超时提供合法默认值。
+# - 按 conf.proto 将 platform.apple.aud 拆分为 aud_app / aud_web，并将所有平台占位符改为合法 Kratos 环境变量表达式（DEV 下可留空，非 DEV 须填真实凭据）。
 label:
   service: "${SERVICE:lares.account.interface}"
   profile: "${PROFILE:DEV}"
   version: "${VERSION:v0.0.1}"
   color: "${COLOR:local}"
+  zone: 1
   node: "${NODE}"
   language: "${LANGUAGE:en}"
 trace:
-  endpoint: http://localhost:14268/api/traces
+  endpoint: "${TRACE_ENDPOINT:http://localhost:14268/api/traces}"
 log:
   type: zap
   level: debug
 server:
+  health: 0.0.0.0:8000
   http:
-    addr: 0.0.0.0:8001
+    network: tcp
+    addr: "${POD_IP}:8100"
     timeout: 5s
   grpc:
-    addr: 0.0.0.0:9001
+    network: tcp
+    addr: "${POD_IP}:9100"
     timeout: 5s
 data:
   postgresql:
-    source: ${POSTGRES_SOURCE}
-    database: ${POSTGRES_DATABASE}
-    dial_timeout: ${POSTGRES_DIAL_TIMEOUT}
+    source: "${POSTGRES_SOURCE}"
+    database: "${POSTGRES_DATABASE}"
   redis:
-    addr: ${REDIS_ADDR}
-    password: ${REDIS_PASSWORD}
-    dial_timeout: ${REDIS_DIAL_TIMEOUT}
-    read_timeout: ${REDIS_READ_TIMEOUT}
-    write_timeout: ${REDIS_WRITE_TIMEOUT}
+    addr: "${REDIS_ADDR}"
+    password: "${REDIS_PASSWORD:}"
+    cluster: false
+    dial_timeout: "${REDIS_DIAL_TIMEOUT:1s}"
+    read_timeout: "${REDIS_READ_TIMEOUT:0.5s}"
+    write_timeout: "${REDIS_WRITE_TIMEOUT:0.5s}"
 platform:
   apple:
-    aud: {{APPLE_AUD}}
-    iss: {{APPLE_ISS}}
-    key_id: {{APPLE_KEY_ID}}
-    team_id: {{APPLE_TEAM_ID}}
-    client_id: {{APPLE_CLIENT_ID}}
-    validator: {{APPLE_VALIDATOR}}
-    secret: {{APPLE_SECRET}}
-    redirect_uri: {{APPLE_REDIRECT_URI}}
-    apple_sa_certs_url: {{APPLE_SACERTS_URL}}
-    apple_auth_token_url: {{APPLE_AUTH_TOKEN_URL}}
+    aud_app: "${APPLE_AUD_APP:}"
+    aud_web: "${APPLE_AUD_WEB:}"
+    iss: "${APPLE_ISS:}"
+    key_id: "${APPLE_KEY_ID:}"
+    team_id: "${APPLE_TEAM_ID:}"
+    client_id: "${APPLE_CLIENT_ID:}"
+    validator: "${APPLE_VALIDATOR:}"
+    secret: "${APPLE_SECRET:}"
+    redirect_uri: "${APPLE_REDIRECT_URI:}"
+    apple_sa_certs_url: "${APPLE_SA_CERTS_URL:}"
+    apple_auth_token_url: "${APPLE_AUTH_TOKEN_URL:}"
   google:
-    aud: {{GOOGLE_AUD}}
-    iss1: {{GOOGLE_ISS1}}
-    iss2: {{GOOGLE_ISS2}}
-    json: {{GOOGLE_JSON}}
+    aud: "${GOOGLE_AUD:}"
+    iss1: "${GOOGLE_ISS1:}"
+    iss2: "${GOOGLE_ISS2:}"
+    json: "${GOOGLE_JSON:}"
   facebook:
-    app_id: {{FACEBOOK_APP_ID}}
-    app_secret: {{FACEBOOK_APP_SECRET}}
+    app_id: "${FACEBOOK_APP_ID:}"
+    app_secret: "${FACEBOOK_APP_SECRET:}"

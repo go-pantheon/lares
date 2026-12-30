@@ -372,45 +372,71 @@ go mod download
 ### 配置
 
 ```bash
-# 1. 复制配置模板
+# 1. 复制全部三份跟踪配置模板
+mkdir -p app/account/configs
 cp app/account/configs.tmpl/config.yaml app/account/configs/config.yaml
+cp app/account/configs.tmpl/registry.yaml app/account/configs/registry.yaml
+cp app/account/configs.tmpl/secret.yaml app/account/configs/secret.yaml
 
-# 2. 编辑配置文件
-vim app/account/configs/config.yaml
+# 2. 通过 PANTHEON_* 环境变量或本地未跟踪的 app/account/configs/*.yaml 自行提供外部连接与凭据
 ```
 
-**关键配置项：**
+> Account 不内置数据库连接、Redis 地址或加密密钥；缺项或不可注册地址将在启动/注册阶段被拒绝。每个 `account` 实例还须独占私有控制目录 `/run/pantheon/control`（目录 `0700`，socket `ops.sock` `0600`），严禁与 `notice` 或其他实例共享。
+
+**关键配置与注册契约：**
+
+- **健康与业务端口**：`server.health` 独立监听 `0.0.0.0:8000`（提供 `/readyz`，不写入 etcd 发现端点）；业务 HTTP 监听 `${POD_IP}:8100`，业务 gRPC 监听 `${POD_IP}:9100`（不再使用旧 `8001`/`9001`，且拒绝 `0.0.0.0` 等未指定地址）。
+- **必需环境变量 / 本地配置**：
+  - `PANTHEON_NODE`（小写 DNS 标签，如 `account-0`）与 `PANTHEON_POD_IP`（非未指定 IP，本机调试可用 `127.0.0.1`，集群使用 Pod IP）
+  - `PANTHEON_POSTGRES_SOURCE` 与 `PANTHEON_POSTGRES_DATABASE`（账号表须先经一次性 `PANTHEON_SCHEMA_MODE=init` Job 初始化；常规启动默认只读 `verify`）
+  - `PANTHEON_REDIS_ADDR`（若 Redis 开启认证须同时提供 `PANTHEON_REDIS_PASSWORD`）
+  - `PANTHEON_TOKEN_KEY`、`PANTHEON_SESSION_KEY`、`PANTHEON_PLATFORM_KEY`（各 16 / 24 / 32 字节，推荐 32 字节；其中 `token_key` 须与 Janus `account_aes_key` 一致）
+  - `registry.yaml`（`etcd.endpoints`，本地单节点可用 `PANTHEON_ETCD_ENDPOINT`，同集群多地址须配置 1–16 个去重端点并设置 `PANTHEON_ETCD_CLUSTER_ID`）
+  - 第三方平台 `platform` 段（`apple.aud_app`/`aud_web`、`google`、`facebook`）在 `DEV` 下默认为空字符串（使用模拟客户端），非 `DEV` 须提供真实平台凭据。
 
 ```yaml
-# 服务配置
+# app/account/configs/config.yaml（节选）
+label:
+  service: "${SERVICE:lares.account.interface}"
+  profile: "${PROFILE:DEV}"
+  version: "${VERSION:v0.0.1}"
+  color: "${COLOR:local}"
+  zone: 1
+  node: "${NODE}"
+  language: "${LANGUAGE:en}"
 server:
+  health: 0.0.0.0:8000
   http:
-    addr: 0.0.0.0:8001
+    network: tcp
+    addr: "${POD_IP}:8100"
+    timeout: 5s
   grpc:
-    addr: 0.0.0.0:9001
-
-# 数据库配置
+    network: tcp
+    addr: "${POD_IP}:9100"
+    timeout: 5s
 data:
   postgresql:
-    source: "postgres://user:password@localhost:5432/lares?sslmode=disable"
+    source: "${POSTGRES_SOURCE}"
+    database: "${POSTGRES_DATABASE}"
+  redis:
+    addr: "${REDIS_ADDR}"
+    password: "${REDIS_PASSWORD:}"
+    cluster: false
+    dial_timeout: "${REDIS_DIAL_TIMEOUT:1s}"
+    read_timeout: "${REDIS_READ_TIMEOUT:0.5s}"
+    write_timeout: "${REDIS_WRITE_TIMEOUT:0.5s}"
 
-# 第三方平台配置
-platform:
-  apple:
-    client_id: "your_apple_client_id"
-    team_id: "your_apple_team_id"
-    key_id: "your_apple_key_id"
-  google:
-    aud: "your_google_client_id"
-  facebook:
-    app_id: "your_facebook_app_id"
-    app_secret: "your_facebook_app_secret"
+# app/account/configs/registry.yaml
+etcd:
+  endpoints:
+    - "${ETCD_ENDPOINT:localhost:2379}"
+  username: "${ETCD_USERNAME:}"
+  password: "${ETCD_PASSWORD:}"
 
-# 安全配置
-secret:
-  token_key: "your_32_byte_token_encryption_key"
-  session_key: "your_32_byte_session_encryption_key"
-  platform_key: "your_32_byte_platform_encryption_key"
+# app/account/configs/secret.yaml（顶层键）
+token_key: "${TOKEN_KEY}"
+session_key: "${SESSION_KEY}"
+platform_key: "${PLATFORM_KEY}"
 ```
 
 ### 启动服务
@@ -422,7 +448,7 @@ make generate
 # 2. 构建服务
 make build
 
-# 3. 启动账户服务
+# 3. 启动账户服务（完成表初始化并配置 PANTHEON_* 环境变量后）
 make run app=account
 
 # 4. 启动公告服务
@@ -432,11 +458,14 @@ make run app=notice
 ### 验证服务
 
 ```bash
-# 检查服务状态
-curl http://localhost:8001/accounts/v1/dev/ping
+# 检查健康端口就绪状态
+curl -i http://127.0.0.1:8000/readyz
+
+# 检查业务 HTTP 端口（8100）状态
+curl http://127.0.0.1:8100/accounts/v1/dev/ping
 
 # 测试用户注册
-curl -X POST http://localhost:8001/accounts/v1/username/register \
+curl -X POST http://127.0.0.1:8100/accounts/v1/username/register \
   -H "Content-Type: application/json" \
   -d '{
     "username": "testuser",

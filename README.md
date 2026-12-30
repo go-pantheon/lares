@@ -370,45 +370,72 @@ go mod download
 ### Configuration
 
 ```bash
-# 1. Copy configuration template
+# 1. Copy all three tracked configuration templates
+mkdir -p app/account/configs
 cp app/account/configs.tmpl/config.yaml app/account/configs/config.yaml
+cp app/account/configs.tmpl/registry.yaml app/account/configs/registry.yaml
+cp app/account/configs.tmpl/secret.yaml app/account/configs/secret.yaml
 
-# 2. Edit configuration file
-vim app/account/configs/config.yaml
+# 2. Supply external connections, credentials, and host settings via PANTHEON_* env vars
+#    or by editing your local untracked app/account/configs/*.yaml files.
 ```
 
-**Key Configuration Items:**
+> Account does not bundle database connections, Redis addresses, or encryption keys. Missing required fields or unregistrable addresses fail startup/registration. Each running `account` instance also requires an exclusive private control directory `/run/pantheon/control` (`0700`, socket `ops.sock` `0600`) and must not share it with `notice` or another instance.
+
+**Key Configuration & Registration Contract:**
+
+- **Health & Business Ports**: `server.health` listens on `0.0.0.0:8000` (serving `/readyz`, excluded from etcd discovery). Business HTTP listens on `${POD_IP}:8100` and business gRPC listens on `${POD_IP}:9100` (legacy `8001`/`9001` and unspecified `0.0.0.0` business registration addresses are rejected).
+- **Required Environment Variables / Local Values**:
+  - `PANTHEON_NODE` (lowercase DNS label, e.g. `account-0`) and `PANTHEON_POD_IP` (non-unspecified IP, e.g. `127.0.0.1` for local dev or cluster Pod IP)
+  - `PANTHEON_POSTGRES_SOURCE` and `PANTHEON_POSTGRES_DATABASE` (account table must be pre-initialized via the one-shot `PANTHEON_SCHEMA_MODE=init` Job; normal startup runs read-only `verify`)
+  - `PANTHEON_REDIS_ADDR` (and `PANTHEON_REDIS_PASSWORD` if Redis auth is enabled)
+  - `PANTHEON_TOKEN_KEY`, `PANTHEON_SESSION_KEY`, `PANTHEON_PLATFORM_KEY` (16, 24, or 32 bytes each; 32 bytes recommended; `token_key` must match Janus `account_aes_key`)
+  - `registry.yaml` (`etcd.endpoints`, optionally `PANTHEON_ETCD_ENDPOINT` for single-node local dev or 1–16 endpoints with `PANTHEON_ETCD_CLUSTER_ID` for multi-endpoint etcd)
+  - OAuth `platform` fields (`apple.aud_app`/`aud_web`, `google`, `facebook`) default to empty strings in `DEV` (mock clients); real credentials are required for non-`DEV` profiles.
 
 ```yaml
-# Service configuration
+# app/account/configs/config.yaml (excerpt)
+label:
+  service: "${SERVICE:lares.account.interface}"
+  profile: "${PROFILE:DEV}"
+  version: "${VERSION:v0.0.1}"
+  color: "${COLOR:local}"
+  zone: 1
+  node: "${NODE}"
+  language: "${LANGUAGE:en}"
 server:
+  health: 0.0.0.0:8000
   http:
-    addr: 0.0.0.0:8001
+    network: tcp
+    addr: "${POD_IP}:8100"
+    timeout: 5s
   grpc:
-    addr: 0.0.0.0:9001
-
-# Database configuration
+    network: tcp
+    addr: "${POD_IP}:9100"
+    timeout: 5s
 data:
   postgresql:
-    source: "postgres://user:password@localhost:5432/lares?sslmode=disable"
+    source: "${POSTGRES_SOURCE}"
+    database: "${POSTGRES_DATABASE}"
+  redis:
+    addr: "${REDIS_ADDR}"
+    password: "${REDIS_PASSWORD:}"
+    cluster: false
+    dial_timeout: "${REDIS_DIAL_TIMEOUT:1s}"
+    read_timeout: "${REDIS_READ_TIMEOUT:0.5s}"
+    write_timeout: "${REDIS_WRITE_TIMEOUT:0.5s}"
 
-# Third-party platform configuration
-platform:
-  apple:
-    client_id: "your_apple_client_id"
-    team_id: "your_apple_team_id"
-    key_id: "your_apple_key_id"
-  google:
-    aud: "your_google_client_id"
-  facebook:
-    app_id: "your_facebook_app_id"
-    app_secret: "your_facebook_app_secret"
+# app/account/configs/registry.yaml
+etcd:
+  endpoints:
+    - "${ETCD_ENDPOINT:localhost:2379}"
+  username: "${ETCD_USERNAME:}"
+  password: "${ETCD_PASSWORD:}"
 
-# Security configuration
-secret:
-  token_key: "your_32_byte_token_encryption_key"
-  session_key: "your_32_byte_session_encryption_key"
-  platform_key: "your_32_byte_platform_encryption_key"
+# app/account/configs/secret.yaml (top-level keys)
+token_key: "${TOKEN_KEY}"
+session_key: "${SESSION_KEY}"
+platform_key: "${PLATFORM_KEY}"
 ```
 
 ### Start Services
@@ -420,7 +447,7 @@ make generate
 # 2. Build service
 make build
 
-# 3. Start account service
+# 3. Start account service (after initializing schema and setting PANTHEON_* vars)
 make run app=account
 
 # 4. Start notice service
@@ -430,11 +457,14 @@ make run app=notice
 ### Service Verification
 
 ```bash
-# Check service status
-curl http://localhost:8001/accounts/v1/dev/ping
+# Check readiness on the health port
+curl -i http://127.0.0.1:8000/readyz
+
+# Check service status on the registered HTTP port (8100)
+curl http://127.0.0.1:8100/accounts/v1/dev/ping
 
 # Test user registration
-curl -X POST http://localhost:8001/accounts/v1/username/register \
+curl -X POST http://127.0.0.1:8100/accounts/v1/username/register \
   -H "Content-Type: application/json" \
   -d '{
     "username": "testuser",

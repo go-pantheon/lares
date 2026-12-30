@@ -1,5 +1,7 @@
+# 单地址本地调试未设置 PANTHEON_ETCD_CLUSTER_ID 时可保留默认回环端点；
+# 同集群多地址部署请在 endpoints 中配置 1..16 个去重 host:port 并设置 PANTHEON_ETCD_CLUSTER_ID。
 etcd:
   endpoints:
-    - localhost:2379
-  username: ${ETCD_USERNAME}
-  password: ${ETCD_PASSWORD}
+    - "${ETCD_ENDPOINT:localhost:2379}"
+  username: "${ETCD_USERNAME:}"
+  password: "${ETCD_PASSWORD:}"
