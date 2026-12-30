@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -182,9 +183,28 @@ func run(args []string, rawMode string, present bool) (string, error) {
 	return "", serve(c, &bc)
 }
 
+func validateAccountEndpoints(httpAddr, grpcAddr string) error {
+	ap, err := netip.ParseAddrPort(httpAddr)
+	if err != nil || httpAddr != ap.String() || ap.Port() != 8100 ||
+		ap.Addr().IsUnspecified() || ap.Addr().Is4In6() || ap.Addr().Zone() != "" ||
+		grpcAddr != netip.AddrPortFrom(ap.Addr(), 9100).String() {
+		return errors.New("invalid account endpoints")
+	}
+
+	return nil
+}
+
 func serve(c config.Config, bc *conf.Bootstrap) error {
 	if bc.Server.GetHttp() == nil || bc.Server.GetGrpc() == nil || bc.Server.Health == "" || bc.Log == nil || bc.Trace == nil || bc.Platform == nil {
 		return errors.New("incomplete account service configuration")
+	}
+
+	if err := validateAccountEndpoints(bc.Server.Http.Addr, bc.Server.Grpc.Addr); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(bc.Data.GetRedis().GetAddr()) == "" {
+		return errors.New("redis address is required")
 	}
 
 	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)

@@ -18,6 +18,8 @@ import (
 	"github.com/go-kratos/kratos/v3/config/env"
 	"github.com/go-kratos/kratos/v3/config/file"
 	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/security/aes"
@@ -168,14 +170,8 @@ func loadAccountTemplate(t *testing.T, tmplDir string) (*conf.Bootstrap, *conf.R
 	return &bc, &rc, &sc
 }
 
-func buildAccountRegistrationInstance(t *testing.T, a *server.Admission, bc *conf.Bootstrap) *registry.ServiceInstance {
+func captureRegistrationInstance(t *testing.T, a *server.Admission, bc *conf.Bootstrap, httpURL, grpcURL *url.URL, extra ...kratos.Option) *registry.ServiceInstance {
 	t.Helper()
-
-	httpURL, err := url.Parse("http://" + bc.GetServer().GetHttp().GetAddr())
-	require.NoError(t, err)
-
-	grpcURL, err := url.Parse("grpc://" + bc.GetServer().GetGrpc().GetAddr())
-	require.NoError(t, err)
 
 	capReg := &captureRegistrar{}
 
@@ -183,6 +179,7 @@ func buildAccountRegistrationInstance(t *testing.T, a *server.Admission, bc *con
 	defer cancel()
 
 	opts := a.Registration(bc.Label, httpURL, grpcURL)
+	opts = append(opts, extra...)
 	opts = append(opts,
 		kratos.Context(ctx),
 		kratos.Registrar(capReg),
@@ -199,11 +196,8 @@ func buildAccountRegistrationInstance(t *testing.T, a *server.Admission, bc *con
 	return capReg.got
 }
 
-func checkRegistrationAdmission(t *testing.T, bc *conf.Bootstrap, rc *conf.Registry) (bool, error) {
+func checkRegistrationAdmission(t *testing.T, a *server.Admission, inst *registry.ServiceInstance, rc *conf.Registry) (bool, error) {
 	t.Helper()
-
-	a := server.NewAdmission()
-	inst := buildAccountRegistrationInstance(t, a, bc)
 
 	depCalled := false
 	reg, cleanup, err := admission.NewRegistrar(
@@ -233,12 +227,14 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 	tmplDir, err := filepath.Abs("../../configs.tmpl")
 	require.NoError(t, err)
 
-	t.Run("valid_defaults_and_real_registration_contract", func(t *testing.T) {
+	t.Run("valid_defaults_and_real_kratos_endpoints", func(t *testing.T) {
 		clearAccountTemplateEnv(t)
 
 		for k, v := range baseAccountTemplateEnv() {
 			t.Setenv(k, v)
 		}
+
+		t.Setenv("PANTHEON_POD_IP", "127.0.0.1")
 
 		bc, rc, sc := loadAccountTemplate(t, tmplDir)
 
@@ -251,8 +247,8 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 		require.Equal(t, "en", bc.Label.Language)
 
 		require.Equal(t, "0.0.0.0:8000", bc.Server.Health)
-		require.Equal(t, "192.0.2.10:8100", bc.Server.Http.Addr)
-		require.Equal(t, "192.0.2.10:9100", bc.Server.Grpc.Addr)
+		require.Equal(t, "127.0.0.1:8100", bc.Server.Http.Addr)
+		require.Equal(t, "127.0.0.1:9100", bc.Server.Grpc.Addr)
 		require.Equal(t, 5*time.Second, bc.Server.Http.Timeout.AsDuration())
 		require.Equal(t, 5*time.Second, bc.Server.Grpc.Timeout.AsDuration())
 
@@ -281,10 +277,64 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 		_, err = aes.NewAESCipher([]byte(sc.PlatformKey))
 		require.NoError(t, err)
 
-		accepted, err := checkRegistrationAdmission(t, bc, rc)
+		require.NoError(t, validateAccountEndpoints(bc.Server.Http.Addr, bc.Server.Grpc.Addr))
+
+		hs := http.NewServer(http.Address(bc.Server.Http.Addr))
+		gs := grpc.NewServer(grpc.Address(bc.Server.Grpc.Addr))
+
+		httpURL, err := hs.Endpoint()
+		require.NoError(t, err)
+
+		grpcURL, err := gs.Endpoint()
+		require.NoError(t, err)
+
+		a := server.NewAdmission()
+		inst := captureRegistrationInstance(t, a, bc, httpURL, grpcURL, kratos.Server(hs, gs))
+		require.Equal(t, []string{"http://127.0.0.1:8100", "grpc://127.0.0.1:9100"}, inst.Endpoints)
+
+		accepted, err := checkRegistrationAdmission(t, a, inst, rc)
 		require.NoError(t, err)
 		require.True(t, accepted)
 	})
+
+	for _, tc := range []struct {
+		name     string
+		podIP    string
+		wantHTTP string
+		wantGRPC string
+	}{
+		{name: "ipv4_unicast", podIP: "192.0.2.10", wantHTTP: "192.0.2.10:8100", wantGRPC: "192.0.2.10:9100"},
+		{name: "ipv6_loopback", podIP: "[::1]", wantHTTP: "[::1]:8100", wantGRPC: "[::1]:9100"},
+		{name: "ipv6_unicast", podIP: "[2001:db8::1]", wantHTTP: "[2001:db8::1]:8100", wantGRPC: "[2001:db8::1]:9100"},
+	} {
+		t.Run("valid_neighbor_"+tc.name, func(t *testing.T) {
+			clearAccountTemplateEnv(t)
+
+			for k, v := range baseAccountTemplateEnv() {
+				t.Setenv(k, v)
+			}
+
+			t.Setenv("PANTHEON_POD_IP", tc.podIP)
+
+			bc, rc, _ := loadAccountTemplate(t, tmplDir)
+			require.Equal(t, tc.wantHTTP, bc.Server.Http.Addr)
+			require.Equal(t, tc.wantGRPC, bc.Server.Grpc.Addr)
+			require.NoError(t, validateAccountEndpoints(bc.Server.Http.Addr, bc.Server.Grpc.Addr))
+
+			httpURL, err := url.Parse("http://" + bc.Server.Http.Addr)
+			require.NoError(t, err)
+
+			grpcURL, err := url.Parse("grpc://" + bc.Server.Grpc.Addr)
+			require.NoError(t, err)
+
+			a := server.NewAdmission()
+			inst := captureRegistrationInstance(t, a, bc, httpURL, grpcURL)
+
+			accepted, err := checkRegistrationAdmission(t, a, inst, rc)
+			require.NoError(t, err)
+			require.True(t, accepted)
+		})
+	}
 
 	t.Run("platform_placeholders_expand", func(t *testing.T) {
 		clearAccountTemplateEnv(t)
@@ -322,26 +372,55 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 		require.Equal(t, "fb-app", bc.Platform.Facebook.AppId)
 		require.Equal(t, "fb-placeholder", bc.Platform.Facebook.AppSecret)
 	})
+}
+
+func TestAccountTemplateRejectsInvalidConfig(t *testing.T) {
+	tmplDir, err := filepath.Abs("../../configs.tmpl")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name     string
+		unset    string
+		override map[string]string
+		wantErr  string
+	}{
+		{name: "missing_pod_ip", unset: "PANTHEON_POD_IP", wantErr: "invalid account endpoints"},
+		{name: "unspecified_pod_ip", override: map[string]string{"PANTHEON_POD_IP": "0.0.0.0"}, wantErr: "invalid account endpoints"},
+		{name: "unspecified_ipv6_pod_ip", override: map[string]string{"PANTHEON_POD_IP": "[::]"}, wantErr: "invalid account endpoints"},
+		{name: "ipv4_in_ipv6_pod_ip", override: map[string]string{"PANTHEON_POD_IP": "[::ffff:127.0.0.1]"}, wantErr: "invalid account endpoints"},
+		{name: "hostname_pod_ip", override: map[string]string{"PANTHEON_POD_IP": "localhost"}, wantErr: "invalid account endpoints"},
+		{name: "missing_redis_addr", unset: "PANTHEON_REDIS_ADDR", wantErr: "redis address is required"},
+		{name: "whitespace_redis_addr", override: map[string]string{"PANTHEON_REDIS_ADDR": "   "}, wantErr: "redis address is required"},
+	} {
+		t.Run("serve_rejects_template_"+tc.name, func(t *testing.T) {
+			clearAccountTemplateEnv(t)
+
+			for k, v := range baseAccountTemplateEnv() {
+				if k == tc.unset {
+					continue
+				}
+
+				t.Setenv(k, v)
+			}
+
+			for k, v := range tc.override {
+				t.Setenv(k, v)
+			}
+
+			bc, _, _ := loadAccountTemplate(t, tmplDir)
+			require.EqualError(t, serve(nil, bc), tc.wantErr)
+		})
+	}
 
 	for _, tc := range []struct {
 		name      string
 		unset     string
 		override  map[string]string
-		alter     func(*conf.Bootstrap)
 		expectErr bool
 	}{
 		{name: "missing_node", unset: "PANTHEON_NODE"},
 		{name: "invalid_node", override: map[string]string{"PANTHEON_NODE": "Account_0"}},
-		{name: "missing_pod_ip", unset: "PANTHEON_POD_IP"},
-		{name: "unspecified_pod_ip", override: map[string]string{"PANTHEON_POD_IP": "0.0.0.0"}},
 		{name: "wrong_service_name", override: map[string]string{"PANTHEON_SERVICE": "lares.notice.interface"}},
-		{name: "legacy_ports_8001_9001", alter: func(b *conf.Bootstrap) {
-			b.Server.Http.Addr = "192.0.2.10:8001"
-			b.Server.Grpc.Addr = "192.0.2.10:9001"
-		}},
-		{name: "mismatched_http_grpc_ip", alter: func(b *conf.Bootstrap) {
-			b.Server.Grpc.Addr = "192.0.2.11:9100"
-		}},
 		{name: "empty_etcd_endpoint", override: map[string]string{"PANTHEON_ETCD_ENDPOINT": ""}, expectErr: true},
 		{name: "invalid_cluster_id", override: map[string]string{"PANTHEON_ETCD_CLUSTER_ID": "not-a-uint64"}, expectErr: true},
 	} {
@@ -361,11 +440,17 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 			}
 
 			bc, rc, _ := loadAccountTemplate(t, tmplDir)
-			if tc.alter != nil {
-				tc.alter(bc)
-			}
 
-			accepted, err := checkRegistrationAdmission(t, bc, rc)
+			httpURL, err := url.Parse("http://" + bc.Server.Http.Addr)
+			require.NoError(t, err)
+
+			grpcURL, err := url.Parse("grpc://" + bc.Server.Grpc.Addr)
+			require.NoError(t, err)
+
+			a := server.NewAdmission()
+			inst := captureRegistrationInstance(t, a, bc, httpURL, grpcURL)
+
+			accepted, err := checkRegistrationAdmission(t, a, inst, rc)
 			if tc.expectErr {
 				require.Error(t, err)
 			} else {
@@ -377,7 +462,7 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 	}
 }
 
-func TestServeRejectsMissingRequiredSections(t *testing.T) {
+func TestServeRejectsInvalidBootstrap(t *testing.T) {
 	t.Parallel()
 
 	makeComplete := func() *conf.Bootstrap {
@@ -399,23 +484,47 @@ func TestServeRejectsMissingRequiredSections(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name  string
-		alter func(*conf.Bootstrap)
+		name    string
+		alter   func(*conf.Bootstrap)
+		wantErr string
 	}{
-		{name: "missing_health", alter: func(b *conf.Bootstrap) { b.Server.Health = "" }},
-		{name: "missing_http", alter: func(b *conf.Bootstrap) { b.Server.Http = nil }},
-		{name: "missing_grpc", alter: func(b *conf.Bootstrap) { b.Server.Grpc = nil }},
-		{name: "missing_log", alter: func(b *conf.Bootstrap) { b.Log = nil }},
-		{name: "missing_trace", alter: func(b *conf.Bootstrap) { b.Trace = nil }},
-		{name: "missing_platform", alter: func(b *conf.Bootstrap) { b.Platform = nil }},
+		{name: "missing_health", alter: func(b *conf.Bootstrap) { b.Server.Health = "" }, wantErr: "incomplete account service configuration"},
+		{name: "missing_http", alter: func(b *conf.Bootstrap) { b.Server.Http = nil }, wantErr: "incomplete account service configuration"},
+		{name: "missing_grpc", alter: func(b *conf.Bootstrap) { b.Server.Grpc = nil }, wantErr: "incomplete account service configuration"},
+		{name: "missing_log", alter: func(b *conf.Bootstrap) { b.Log = nil }, wantErr: "incomplete account service configuration"},
+		{name: "missing_trace", alter: func(b *conf.Bootstrap) { b.Trace = nil }, wantErr: "incomplete account service configuration"},
+		{name: "missing_platform", alter: func(b *conf.Bootstrap) { b.Platform = nil }, wantErr: "incomplete account service configuration"},
+		{name: "empty_http_addr", alter: func(b *conf.Bootstrap) { b.Server.Http.Addr = "" }, wantErr: "invalid account endpoints"},
+		{name: "missing_host_http_addr", alter: func(b *conf.Bootstrap) { b.Server.Http.Addr = ":8100" }, wantErr: "invalid account endpoints"},
+		{name: "unspecified_http_grpc_addr", alter: func(b *conf.Bootstrap) {
+			b.Server.Http.Addr = "0.0.0.0:8100"
+			b.Server.Grpc.Addr = "0.0.0.0:9100"
+		}, wantErr: "invalid account endpoints"},
+		{name: "legacy_ports_8001_9001", alter: func(b *conf.Bootstrap) {
+			b.Server.Http.Addr = "192.0.2.10:8001"
+			b.Server.Grpc.Addr = "192.0.2.10:9001"
+		}, wantErr: "invalid account endpoints"},
+		{name: "mismatched_http_grpc_ip", alter: func(b *conf.Bootstrap) {
+			b.Server.Grpc.Addr = "192.0.2.11:9100"
+		}, wantErr: "invalid account endpoints"},
+		{name: "non_canonical_ipv6", alter: func(b *conf.Bootstrap) {
+			b.Server.Http.Addr = "[2001:0db8::1]:8100"
+			b.Server.Grpc.Addr = "[2001:0db8::1]:9100"
+		}, wantErr: "invalid account endpoints"},
+		{name: "ipv6_with_zone", alter: func(b *conf.Bootstrap) {
+			b.Server.Http.Addr = "[fe80::1%eth0]:8100"
+			b.Server.Grpc.Addr = "[fe80::1%eth0]:9100"
+		}, wantErr: "invalid account endpoints"},
+		{name: "nil_redis", alter: func(b *conf.Bootstrap) { b.Data.Redis = nil }, wantErr: "redis address is required"},
+		{name: "empty_redis_addr", alter: func(b *conf.Bootstrap) { b.Data.Redis.Addr = "" }, wantErr: "redis address is required"},
+		{name: "whitespace_redis_addr", alter: func(b *conf.Bootstrap) { b.Data.Redis.Addr = " \t " }, wantErr: "redis address is required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			bc := makeComplete()
 			tc.alter(bc)
-			err := serve(nil, bc)
-			require.EqualError(t, err, "incomplete account service configuration")
+			require.EqualError(t, serve(nil, bc), tc.wantErr)
 		})
 	}
 }
@@ -437,55 +546,64 @@ func TestAccountTemplateSubprocessBehavior(t *testing.T) {
 	tmplDir, err := filepath.Abs("../../configs.tmpl")
 	require.NoError(t, err)
 
-	t.Run("verify_rejects_missing_secrets_without_leaking", func(t *testing.T) {
-		t.Parallel()
-
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
-		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAccountTemplateSubprocessBehavior$", "--")
-		cmd.Args = append(cmd.Args, "-conf", tmplDir)
-		cmd.Env = []string{
-			"LARES_ACCOUNT_TMPL_CHILD=1",
-			"GOMAXPROCS=2",
-			"PANTHEON_POSTGRES_SOURCE=postgresql://pantheon:" + "synthetic-marker@127.0.0.1:5432/pantheon?sslmode=disable",
+	validEnv := func(omit string, overrides map[string]string) []string {
+		envMap := map[string]string{
+			"LARES_ACCOUNT_TMPL_CHILD":   "1",
+			"GOMAXPROCS":                 "2",
+			"PANTHEON_NODE":              "account-0",
+			"PANTHEON_POD_IP":            "192.0.2.10",
+			"PANTHEON_POSTGRES_SOURCE":   "postgresql://pantheon:" + "synthetic-marker@127.0.0.1:5432/pantheon?sslmode=disable",
+			"PANTHEON_POSTGRES_DATABASE": "pantheon",
+			"PANTHEON_REDIS_ADDR":        "127.0.0.1:6379",
+			"PANTHEON_TOKEN_KEY":         strings.Repeat("a", 32),
+			"PANTHEON_SESSION_KEY":       strings.Repeat("b", 32),
+			"PANTHEON_PLATFORM_KEY":      strings.Repeat("c", 32),
 		}
 
-		output, runErr := cmd.CombinedOutput()
-		require.Error(t, runErr)
-		require.NotNil(t, cmd.ProcessState)
-		require.Equal(t, 1, cmd.ProcessState.ExitCode())
-		require.Contains(t, string(output), "account command failed")
-		require.NotContains(t, string(output), "synthetic-marker")
-	})
+		delete(envMap, omit)
 
-	t.Run("verify_rejects_missing_postgres_database", func(t *testing.T) {
-		t.Parallel()
-
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
-		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAccountTemplateSubprocessBehavior$", "--")
-		cmd.Args = append(cmd.Args, "-conf", tmplDir)
-		cmd.Env = []string{
-			"LARES_ACCOUNT_TMPL_CHILD=1",
-			"GOMAXPROCS=2",
-			"PANTHEON_NODE=account-0",
-			"PANTHEON_POD_IP=192.0.2.10",
-			"PANTHEON_POSTGRES_SOURCE=postgresql://pantheon:" + "synthetic-marker@127.0.0.1:5432/pantheon?sslmode=disable",
-			"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
-			"PANTHEON_TOKEN_KEY=" + strings.Repeat("a", 32),
-			"PANTHEON_SESSION_KEY=" + strings.Repeat("b", 32),
-			"PANTHEON_PLATFORM_KEY=" + strings.Repeat("c", 32),
+		for k, v := range overrides {
+			envMap[k] = v
 		}
 
-		output, runErr := cmd.CombinedOutput()
-		require.Error(t, runErr)
-		require.NotNil(t, cmd.ProcessState)
-		require.Equal(t, 1, cmd.ProcessState.ExitCode())
-		require.Contains(t, string(output), "account command failed")
-		require.NotContains(t, string(output), "synthetic-marker")
-	})
+		out := make([]string, 0, len(envMap))
+		for k, v := range envMap {
+			out = append(out, k+"="+v)
+		}
+
+		return out
+	}
+
+	for _, tc := range []struct {
+		name      string
+		omit      string
+		overrides map[string]string
+	}{
+		{name: "verify_rejects_missing_pod_ip", omit: "PANTHEON_POD_IP"},
+		{name: "verify_rejects_unspecified_pod_ip", overrides: map[string]string{"PANTHEON_POD_IP": "0.0.0.0"}},
+		{name: "verify_rejects_missing_redis_addr", omit: "PANTHEON_REDIS_ADDR"},
+		{name: "verify_rejects_whitespace_redis_addr", overrides: map[string]string{"PANTHEON_REDIS_ADDR": "   "}},
+		{name: "verify_rejects_missing_secrets_without_leaking", omit: "PANTHEON_TOKEN_KEY"},
+		{name: "verify_rejects_missing_postgres_database", omit: "PANTHEON_POSTGRES_DATABASE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAccountTemplateSubprocessBehavior$", "--")
+			cmd.Args = append(cmd.Args, "-conf", tmplDir)
+			cmd.Env = validEnv(tc.omit, tc.overrides)
+
+			output, runErr := cmd.CombinedOutput()
+			require.Error(t, runErr)
+			require.NotNil(t, cmd.ProcessState)
+			require.Equal(t, 1, cmd.ProcessState.ExitCode())
+			require.Contains(t, string(output), "account command failed")
+			require.NotContains(t, string(output), "synthetic-marker")
+		})
+	}
 
 	t.Run("init_branch_unchanged_with_template", func(t *testing.T) {
 		t.Parallel()
