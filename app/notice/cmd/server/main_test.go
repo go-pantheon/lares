@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"log"
 	"log/slog"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/lares/app/notice/internal/conf"
 	"github.com/go-pantheon/lares/internal/admission"
+	"github.com/go-pantheon/lares/internal/startup"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,8 +75,9 @@ func TestConfigTemplateScans(t *testing.T) {
 	tmplDir, err := filepath.Abs("../../configs.tmpl")
 	require.NoError(t, err)
 
-	bc, rc, err := loadConfig(tmplDir)
+	bc, rc, stage, err := loadConfig(tmplDir)
 	require.NoError(t, err)
+	require.Empty(t, stage)
 
 	require.NotNil(t, bc.Label)
 	require.Equal(t, "lares.notice.interface", bc.Label.Service)
@@ -119,8 +122,9 @@ func TestLoadConfigRestoresDefaultLogger(t *testing.T) {
 		case "initial":
 			initial := slog.Default()
 
-			_, _, err := loadConfig(filepath.Join(t.TempDir(), "missing"))
+			_, _, stage, err := loadConfig(filepath.Join(t.TempDir(), "missing"))
 			require.Error(t, err)
+			require.Equal(t, startup.StageConfigLoad, stage)
 			require.Same(t, initial, slog.Default())
 			slog.Error("initial-logger-restored")
 		case "custom":
@@ -128,16 +132,20 @@ func TestLoadConfigRestoresDefaultLogger(t *testing.T) {
 
 			custom := slog.New(slog.NewTextHandler(buf, nil))
 			slog.SetDefault(custom)
+			log.SetOutput(buf)
 
 			tmplDir, err := filepath.Abs("../../configs.tmpl")
 			require.NoError(t, err)
 
-			_, _, err = loadConfig(tmplDir)
+			_, _, stage, err := loadConfig(tmplDir)
 			require.NoError(t, err)
+			require.Empty(t, stage)
 			require.Same(t, custom, slog.Default())
 
 			slog.Info("restored-logger-check")
+			log.Print("restored-stdlog-check")
 			require.Contains(t, buf.String(), "restored-logger-check")
+			require.Contains(t, buf.String(), "restored-stdlog-check")
 		}
 
 		return
@@ -184,17 +192,38 @@ func TestStartupFailureSanitized(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
 
+	tmplDir, err := filepath.Abs("../../configs.tmpl")
+	require.NoError(t, err)
+
 	const secret = "synthetic-notice-cred-marker"
 
 	for _, tc := range []struct {
-		name string
-		body string
-		args []string
+		name      string
+		body      string
+		writeFile bool
+		args      []string
+		env       []string
+		wantStage string
 	}{
-		{"bad_args", "", []string{"-synthetic"}},
-		{"missing_conf", "", []string{"-conf", "missing"}},
-		{"malformed_yaml", "data:\n  postgresql:\n    source: postgres://u:" + secret + "@localhost/db\n  bad: [", nil},
-		{"incomplete_conf", `{"data":{"redis":{"password":"` + secret + `"}}}`, nil},
+		{name: "bad_args", args: []string{"-synthetic=" + secret}, wantStage: startup.StageArguments},
+		{name: "bad_control", args: []string{"-drain-status", secret}, wantStage: startup.StageControl},
+		{name: "missing_conf", args: []string{"-conf", "missing-" + secret}, wantStage: startup.StageConfigLoad},
+		{name: "malformed_yaml", body: "data:\n  postgresql:\n    source: postgres://u:" + secret + "@localhost/db\n  bad: [", writeFile: true, wantStage: startup.StageConfigLoad},
+		{name: "bad_data_type", body: `{"data":"` + secret + `"}`, writeFile: true, wantStage: startup.StageConfigScan},
+		{name: "empty_object", body: `{}`, writeFile: true, wantStage: startup.StageConfigRequired},
+		{name: "empty_dir", wantStage: startup.StageConfigRequired},
+		{name: "incomplete_conf", body: `{"data":{"redis":{"password":"` + secret + `"}}}`, writeFile: true, wantStage: startup.StageConfigRequired},
+		{
+			name: "dependency_init_after_xlog",
+			args: []string{"-conf", tmplDir},
+			env: []string{
+				"PANTHEON_PROFILE=" + secret + "-profile",
+				"PANTHEON_NODE=notice-0",
+				"PANTHEON_POSTGRES_SOURCE=postgresql://pantheon:" + secret + "@127.0.0.1:5432/pantheon?sslmode=disable",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+			},
+			wantStage: startup.StageDependencyInit,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -205,7 +234,11 @@ func TestStartupFailureSanitized(t *testing.T) {
 			if args == nil {
 				confDir := filepath.Join(dir, "conf")
 				require.NoError(t, os.MkdirAll(confDir, 0o700))
-				require.NoError(t, os.WriteFile(filepath.Join(confDir, "config.yaml"), []byte(tc.body), 0o600))
+
+				if tc.writeFile {
+					require.NoError(t, os.WriteFile(filepath.Join(confDir, "config.yaml"), []byte(tc.body), 0o600))
+				}
+
 				args = []string{"-conf", confDir}
 			}
 
@@ -215,7 +248,8 @@ func TestStartupFailureSanitized(t *testing.T) {
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestStartupFailureSanitized$", "--")
 			cmd.Args = append(cmd.Args, args...)
 			cmd.Dir = dir
-			cmd.Env = []string{"LARES_NOTICE_STARTUP_CHILD=1", "GOMAXPROCS=2"}
+
+			cmd.Env = append([]string{"LARES_NOTICE_STARTUP_CHILD=1", "GOMAXPROCS=2"}, tc.env...)
 
 			var stdout, stderr bytes.Buffer
 
@@ -226,7 +260,8 @@ func TestStartupFailureSanitized(t *testing.T) {
 			require.Error(t, runErr)
 			require.NotNil(t, cmd.ProcessState)
 			require.Equal(t, 1, cmd.ProcessState.ExitCode())
-			require.Contains(t, stderr.String(), "notice command failed")
+			require.Empty(t, stdout.String())
+			require.Equal(t, "notice command failed stage="+tc.wantStage+"\n", stderr.String())
 			require.NotContains(t, stdout.String(), secret)
 			require.NotContains(t, stderr.String(), secret)
 		})

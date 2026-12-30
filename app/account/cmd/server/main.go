@@ -31,6 +31,7 @@ import (
 	accountdata "github.com/go-pantheon/lares/app/account/internal/http/data"
 	"github.com/go-pantheon/lares/app/account/internal/pkg/security"
 	"github.com/go-pantheon/lares/app/account/internal/server"
+	"github.com/go-pantheon/lares/internal/startup"
 )
 
 func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, logger *slog.Logger, admission *server.Admission) (*kratos.App, func(), error) {
@@ -71,32 +72,33 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 func main() {
 	args := os.Args[1:]
 	if len(args) > 0 && strings.HasPrefix(args[0], "-drain") {
-		exitOnError(controlCommand(args, os.Stdout, server.Control))
+		exitOnStageError(startup.StageControl, controlCommand(args, os.Stdout, server.Control))
 		return
 	}
 
 	raw, present := os.LookupEnv("PANTHEON_SCHEMA_MODE")
 	diagnostic := raw == "init" || (os.Getenv("PANTHEON_NODE") == "account-init" && present && raw != "verify")
 
-	if diagnostic {
-		// Kratos logs raw config on decode failure. Keep watchers silent until process exit.
-		slog.SetDefault(slog.New(slog.DiscardHandler))
-	}
+	// Keep default slog and stdlib log silenced throughout startup until
+	// normal serving restores the runtime logger, avoiding raw config/DSN leaks.
+	logState := startup.SilenceLogs()
 
-	stage, err := run(args, raw, present)
+	stage, err := runWithLogState(args, raw, present, logState)
 	if diagnostic && err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "account init failed stage="+stage)
 		os.Exit(1)
 	}
 
-	exitOnError(err)
+	exitOnStageError(stage, err)
 }
 
 func exitOnError(err error) {
+	exitOnStageError(startup.StageRun, err)
+}
+
+func exitOnStageError(stage string, err error) {
 	if err != nil {
-		// Configuration, transport and database errors may include credentials.
-		slog.Error("account command failed")
-		os.Exit(1)
+		startup.FailExit("account", stage)
 	}
 }
 
@@ -131,56 +133,78 @@ func schemaMode(value string, present bool) (string, error) {
 	return value, nil
 }
 
-func run(args []string, rawMode string, present bool) (string, error) {
+func loadConfig(flagConf string, includeService bool) (*conf.Bootstrap, *conf.Registry, *conf.Secret, string, error) {
+	var (
+		bc conf.Bootstrap
+		rc conf.Registry
+		sc conf.Secret
+	)
+
+	stage, err := startup.LoadSnapshot([]config.Source{
+		env.NewSource(profile.OrgPrefix),
+		file.NewSource(flagConf),
+	}, func(c config.Config) error {
+		if err := c.Scan(&bc); err != nil {
+			return err
+		}
+
+		if !includeService {
+			return nil
+		}
+
+		if err := c.Scan(&rc); err != nil {
+			return err
+		}
+
+		return c.Scan(&sc)
+	})
+	if err != nil {
+		return nil, nil, nil, stage, err
+	}
+
+	return &bc, &rc, &sc, "", nil
+}
+
+func runWithLogState(args []string, rawMode string, present bool, logState startup.LogState) (string, error) {
 	flags := flag.NewFlagSet("account", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("conf", "app/account/configs", "config path")
 
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return "arguments", errors.New("invalid account arguments")
+		return startup.StageArguments, errors.New("invalid account arguments")
 	}
 
 	mode, err := schemaMode(rawMode, present)
 	if err != nil {
-		return "mode", err
+		return startup.StageMode, err
 	}
 
 	flagConf, err := filepath.Abs(*dir)
 	if err != nil {
-		return "config_path", err
+		return startup.StageConfigPath, err
 	}
 
-	c := config.New(
-		config.WithSource(
-			env.NewSource(profile.OrgPrefix),
-			file.NewSource(flagConf),
-		),
-	)
-	defer func() { _ = c.Close() }()
-
-	if err := c.Load(); err != nil {
-		return "config_load", err
-	}
-
-	var bc conf.Bootstrap
-	if err := c.Scan(&bc); err != nil {
-		return "config_scan", err
+	bc, rc, sc, stage, err := loadConfig(flagConf, mode != "init")
+	if err != nil {
+		return stage, err
 	}
 
 	if bc.Label == nil || bc.Data == nil {
-		return "config_required", errors.New("missing account configuration")
+		return startup.StageConfigRequired, errors.New("missing account configuration")
 	}
 
 	if mode == "init" {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
+		return startup.RecoverStartup(func() (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
 
-		err := accountdata.InitAccounts(ctx, bc.Data, bc.Label.Zone)
+			err := accountdata.InitAccounts(ctx, bc.Data, bc.Label.Zone)
 
-		return accountdata.InitFailureStage(err), err
+			return accountdata.InitFailureStage(err), err
+		})
 	}
 
-	return "", serve(c, &bc)
+	return serveWithLogState(bc, rc, sc, logState)
 }
 
 func validateAccountEndpoints(httpAddr, grpcAddr string) error {
@@ -194,51 +218,78 @@ func validateAccountEndpoints(httpAddr, grpcAddr string) error {
 	return nil
 }
 
-func serve(c config.Config, bc *conf.Bootstrap) error {
-	if bc.Server.GetHttp() == nil || bc.Server.GetGrpc() == nil || bc.Server.Health == "" || bc.Log == nil || bc.Trace == nil || bc.Platform == nil {
-		return errors.New("incomplete account service configuration")
-	}
+func serve(bc *conf.Bootstrap, rc *conf.Registry, sc *conf.Secret) (string, error) {
+	logState := startup.SilenceLogs()
+	defer logState.Restore()
 
-	if err := validateAccountEndpoints(bc.Server.Http.Addr, bc.Server.Grpc.Addr); err != nil {
-		return err
-	}
+	return serveWithLogState(bc, rc, sc, logState)
+}
 
-	if strings.TrimSpace(bc.Data.GetRedis().GetAddr()) == "" {
-		return errors.New("redis address is required")
-	}
+func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, sc *conf.Secret, logState startup.LogState) (string, error) {
+	var (
+		app           *kratos.App
+		cleanup       func()
+		serviceLogger *slog.Logger
+		openLogs      func()
+	)
 
-	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
+	stage, err := startup.RecoverStartup(func() (string, error) {
+		if bc.Label == nil || bc.Data == nil || bc.Server.GetHttp() == nil || bc.Server.GetGrpc() == nil ||
+			bc.Server.Health == "" || bc.Log == nil || bc.Trace == nil || bc.Platform == nil {
+			return startup.StageConfigRequired, errors.New("incomplete account service configuration")
+		}
 
-	if err := xtime.InitSimple(bc.Label.Language); err != nil {
-		return err
-	}
+		if err := validateAccountEndpoints(bc.Server.Http.Addr, bc.Server.Grpc.Addr); err != nil {
+			return startup.StageConfigRequired, err
+		}
 
-	var rc conf.Registry
-	if err := c.Scan(&rc); err != nil {
-		return err
-	}
+		if strings.TrimSpace(bc.Data.GetRedis().GetAddr()) == "" {
+			return startup.StageConfigRequired, errors.New("redis address is required")
+		}
 
-	var sc conf.Secret
-	if err := c.Scan(&sc); err != nil {
-		return err
-	}
+		profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
 
-	if err := security.Init(&sc); err != nil {
-		return err
-	}
+		if err := xtime.InitSimple(bc.Label.Language); err != nil {
+			return startup.StageDependencyInit, err
+		}
 
-	if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
-		return err
-	}
+		if err := security.Init(sc); err != nil {
+			return startup.StageDependencyInit, err
+		}
 
-	metrics.Init(bc.Label.Service)
-	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+		if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
+			return startup.StageDependencyInit, err
+		}
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, bc.Platform, logger, health.NewServer(bc.Server.Health))
+		metrics.Init(bc.Label.Service)
+
+		var gatedLogger *slog.Logger
+
+		serviceLogger, gatedLogger, openLogs = startup.NewGatedLogger(func() *slog.Logger {
+			return xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+		})
+
+		var initErr error
+
+		app, cleanup, initErr = initApp(bc.Server, bc.Label, rc, bc.Data, bc.Platform, gatedLogger, health.NewServer(bc.Server.Health))
+		if initErr != nil {
+			return startup.StageDependencyInit, initErr
+		}
+
+		return "", nil
+	})
 	if err != nil {
-		return err
+		return stage, err
 	}
+
 	defer cleanup()
 
-	return app.Run()
+	openLogs()
+	logState.RestoreWithLogger(serviceLogger)
+
+	if err := app.Run(); err != nil {
+		return startup.StageRun, err
+	}
+
+	return "", nil
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"log"
 	"log/slog"
 	"math"
 	"os"
@@ -28,6 +27,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/lares/app/notice/internal/conf"
 	"github.com/go-pantheon/lares/internal/admission"
+	"github.com/go-pantheon/lares/internal/startup"
 )
 
 func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, logger *slog.Logger, a *admission.Admission) (*kratos.App, func(), error) {
@@ -82,18 +82,22 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 func main() {
 	args := os.Args[1:]
 	if len(args) > 0 && strings.HasPrefix(args[0], "-drain") {
-		exitOnError(controlCommand(args, os.Stdout, admission.Control))
+		exitOnStageError(startup.StageControl, controlCommand(args, os.Stdout, admission.Control))
 		return
 	}
 
-	exitOnError(run(args))
+	logState := startup.SilenceLogs()
+	stage, err := runWithLogState(args, logState)
+	exitOnStageError(stage, err)
 }
 
 func exitOnError(err error) {
+	exitOnStageError(startup.StageRun, err)
+}
+
+func exitOnStageError(stage string, err error) {
 	if err != nil {
-		// Configuration, transport and database errors may include credentials.
-		slog.Error("notice command failed")
-		os.Exit(1)
+		startup.FailExit("notice", stage)
 	}
 }
 
@@ -116,101 +120,108 @@ func controlCommand(args []string, out io.Writer, query func(context.Context, st
 	return json.NewEncoder(out).Encode(s)
 }
 
-func loadConfig(flagConf string) (*conf.Bootstrap, *conf.Registry, error) {
+func loadConfig(flagConf string) (*conf.Bootstrap, *conf.Registry, string, error) {
 	var (
 		bc conf.Bootstrap
 		rc conf.Registry
 	)
 
-	// Kratos logs raw config on decode failure. Silence default slog while
-	// loading and closing the config source, then restore the caller's logger
-	// and stdlib log writer/flags intact.
-	prevLogger := slog.Default()
-	prevOut := log.Writer()
-	prevFlags := log.Flags()
+	stage, err := startup.LoadSnapshot([]config.Source{
+		env.NewSource(profile.OrgPrefix),
+		file.NewSource(flagConf),
+	}, func(c config.Config) error {
+		if err := c.Scan(&bc); err != nil {
+			return err
+		}
 
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-
-	defer func() {
-		slog.SetDefault(prevLogger)
-		log.SetFlags(prevFlags)
-		log.SetOutput(prevOut)
-	}()
-
-	c := config.New(
-		config.WithSource(
-			env.NewSource(profile.OrgPrefix),
-			file.NewSource(flagConf),
-		),
-	)
-	defer func() { _ = c.Close() }()
-
-	if err := c.Load(); err != nil {
-		return nil, nil, err
+		return c.Scan(&rc)
+	})
+	if err != nil {
+		return nil, nil, stage, err
 	}
 
-	if err := c.Scan(&bc); err != nil {
-		return nil, nil, err
-	}
-
-	if err := c.Scan(&rc); err != nil {
-		return nil, nil, err
-	}
-
-	return &bc, &rc, nil
+	return &bc, &rc, "", nil
 }
 
-func run(args []string) error {
+func runWithLogState(args []string, logState startup.LogState) (string, error) {
 	flags := flag.NewFlagSet("notice", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("conf", "app/notice/configs", "config path")
 
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return errors.New("invalid notice arguments")
+		return startup.StageArguments, errors.New("invalid notice arguments")
 	}
 
 	flagConf, err := filepath.Abs(*dir)
 	if err != nil {
-		return err
+		return startup.StageConfigPath, err
 	}
 
-	bc, rc, err := loadConfig(flagConf)
+	bc, rc, stage, err := loadConfig(flagConf)
 	if err != nil {
-		return err
+		return stage, err
 	}
 
-	return serve(bc, rc)
+	return serveWithLogState(bc, rc, logState)
 }
 
-func serve(bc *conf.Bootstrap, rc *conf.Registry) error {
-	if bc.Label == nil || bc.Data == nil || bc.Server.GetHttp() == nil || bc.Server.GetGrpc() == nil ||
-		bc.Server.GetHealth() == "" || bc.Log == nil || bc.Trace == nil {
-		return errors.New("incomplete notice service configuration")
-	}
+func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, logState startup.LogState) (string, error) {
+	var (
+		app           *kratos.App
+		cleanup       func()
+		serviceLogger *slog.Logger
+		openLogs      func()
+	)
 
-	if bc.Label.Zone > math.MaxUint8 {
-		return errors.New("invalid notice zone")
-	}
+	stage, err := startup.RecoverStartup(func() (string, error) {
+		if bc.Label == nil || bc.Data == nil || bc.Server.GetHttp() == nil || bc.Server.GetGrpc() == nil ||
+			bc.Server.GetHealth() == "" || bc.Log == nil || bc.Trace == nil {
+			return startup.StageConfigRequired, errors.New("incomplete notice service configuration")
+		}
 
-	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
+		if bc.Label.Zone > math.MaxUint8 {
+			return startup.StageConfigRequired, errors.New("invalid notice zone")
+		}
 
-	if err := xtime.InitSimple(bc.Label.Language); err != nil {
-		return err
-	}
+		profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
 
-	if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
-		return err
-	}
+		if err := xtime.InitSimple(bc.Label.Language); err != nil {
+			return startup.StageDependencyInit, err
+		}
 
-	metrics.Init(bc.Label.Service)
+		if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
+			return startup.StageDependencyInit, err
+		}
 
-	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+		metrics.Init(bc.Label.Service)
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, rc, bc.Data, logger, health.NewServer(bc.Server.Health))
+		var gatedLogger *slog.Logger
+
+		serviceLogger, gatedLogger, openLogs = startup.NewGatedLogger(func() *slog.Logger {
+			return xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+		})
+
+		var initErr error
+
+		app, cleanup, initErr = initApp(bc.Server, bc.Label, rc, bc.Data, gatedLogger, health.NewServer(bc.Server.Health))
+		if initErr != nil {
+			return startup.StageDependencyInit, initErr
+		}
+
+		return "", nil
+	})
 	if err != nil {
-		return err
+		return stage, err
 	}
+
 	defer cleanup()
 
-	return app.Run()
+	openLogs()
+	logState.RestoreWithLogger(serviceLogger)
+
+	if err := app.Run(); err != nil {
+		return startup.StageRun, err
+	}
+
+	return "", nil
 }

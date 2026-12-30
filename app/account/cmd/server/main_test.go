@@ -14,18 +14,15 @@ import (
 	"time"
 
 	"github.com/go-kratos/kratos/v3"
-	"github.com/go-kratos/kratos/v3/config"
-	"github.com/go-kratos/kratos/v3/config/env"
-	"github.com/go-kratos/kratos/v3/config/file"
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-kratos/kratos/v3/transport/http"
-	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/security/aes"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
 	"github.com/go-pantheon/lares/app/account/internal/server"
 	"github.com/go-pantheon/lares/internal/admission"
+	"github.com/go-pantheon/lares/internal/startup"
 	"github.com/stretchr/testify/require"
 )
 
@@ -147,27 +144,11 @@ func clearAccountTemplateEnv(t *testing.T) {
 func loadAccountTemplate(t *testing.T, tmplDir string) (*conf.Bootstrap, *conf.Registry, *conf.Secret) {
 	t.Helper()
 
-	c := config.New(
-		config.WithSource(
-			env.NewSource(profile.OrgPrefix),
-			file.NewSource(tmplDir),
-		),
-	)
-	defer func() { _ = c.Close() }()
+	bc, rc, sc, stage, err := loadConfig(tmplDir, true)
+	require.NoError(t, err)
+	require.Empty(t, stage)
 
-	require.NoError(t, c.Load())
-
-	var (
-		bc conf.Bootstrap
-		rc conf.Registry
-		sc conf.Secret
-	)
-
-	require.NoError(t, c.Scan(&bc))
-	require.NoError(t, c.Scan(&rc))
-	require.NoError(t, c.Scan(&sc))
-
-	return &bc, &rc, &sc
+	return bc, rc, sc
 }
 
 func captureRegistrationInstance(t *testing.T, a *server.Admission, bc *conf.Bootstrap, httpURL, grpcURL *url.URL) *registry.ServiceInstance {
@@ -419,7 +400,9 @@ func TestAccountTemplateRejectsInvalidConfig(t *testing.T) {
 			}
 
 			bc, _, _ := loadAccountTemplate(t, tmplDir)
-			require.EqualError(t, serve(nil, bc), tc.wantErr)
+			stage, serveErr := serve(bc, nil, nil)
+			require.Equal(t, startup.StageConfigRequired, stage)
+			require.EqualError(t, serveErr, tc.wantErr)
 		})
 	}
 
@@ -535,7 +518,9 @@ func TestServeRejectsInvalidBootstrap(t *testing.T) {
 
 			bc := makeComplete()
 			tc.alter(bc)
-			require.EqualError(t, serve(nil, bc), tc.wantErr)
+			stage, err := serve(bc, nil, nil)
+			require.Equal(t, startup.StageConfigRequired, stage)
+			require.EqualError(t, err, tc.wantErr)
 		})
 	}
 }
@@ -557,13 +542,16 @@ func TestAccountTemplateSubprocessBehavior(t *testing.T) {
 	tmplDir, err := filepath.Abs("../../configs.tmpl")
 	require.NoError(t, err)
 
+	const sentinel = "synthetic-account-sentinel-marker"
+
 	validEnv := func(omit string, overrides map[string]string) []string {
 		envMap := map[string]string{
 			"LARES_ACCOUNT_TMPL_CHILD":   "1",
 			"GOMAXPROCS":                 "2",
+			"PANTHEON_PROFILE":           sentinel + "-profile",
 			"PANTHEON_NODE":              "account-0",
 			"PANTHEON_POD_IP":            "192.0.2.10",
-			"PANTHEON_POSTGRES_SOURCE":   "postgresql://pantheon:" + "synthetic-marker@127.0.0.1:5432/pantheon?sslmode=disable",
+			"PANTHEON_POSTGRES_SOURCE":   "postgresql://pantheon:" + sentinel + "@127.0.0.1:5432/pantheon?sslmode=disable",
 			"PANTHEON_POSTGRES_DATABASE": "pantheon",
 			"PANTHEON_REDIS_ADDR":        "127.0.0.1:6379",
 			"PANTHEON_TOKEN_KEY":         strings.Repeat("a", 32),
@@ -589,13 +577,14 @@ func TestAccountTemplateSubprocessBehavior(t *testing.T) {
 		name      string
 		omit      string
 		overrides map[string]string
+		wantStage string
 	}{
-		{name: "verify_rejects_missing_pod_ip", omit: "PANTHEON_POD_IP"},
-		{name: "verify_rejects_unspecified_pod_ip", overrides: map[string]string{"PANTHEON_POD_IP": "0.0.0.0"}},
-		{name: "verify_rejects_missing_redis_addr", omit: "PANTHEON_REDIS_ADDR"},
-		{name: "verify_rejects_whitespace_redis_addr", overrides: map[string]string{"PANTHEON_REDIS_ADDR": "   "}},
-		{name: "verify_rejects_missing_secrets_without_leaking", omit: "PANTHEON_TOKEN_KEY"},
-		{name: "verify_rejects_missing_postgres_database", omit: "PANTHEON_POSTGRES_DATABASE"},
+		{name: "verify_rejects_missing_pod_ip", omit: "PANTHEON_POD_IP", wantStage: startup.StageConfigRequired},
+		{name: "verify_rejects_unspecified_pod_ip", overrides: map[string]string{"PANTHEON_POD_IP": "0.0.0.0"}, wantStage: startup.StageConfigRequired},
+		{name: "verify_rejects_missing_redis_addr", omit: "PANTHEON_REDIS_ADDR", wantStage: startup.StageConfigRequired},
+		{name: "verify_rejects_whitespace_redis_addr", overrides: map[string]string{"PANTHEON_REDIS_ADDR": "   "}, wantStage: startup.StageConfigRequired},
+		{name: "verify_rejects_missing_secrets_without_leaking", omit: "PANTHEON_TOKEN_KEY", wantStage: startup.StageDependencyInit},
+		{name: "verify_rejects_missing_postgres_database", omit: "PANTHEON_POSTGRES_DATABASE", wantStage: startup.StageDependencyInit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -607,12 +596,73 @@ func TestAccountTemplateSubprocessBehavior(t *testing.T) {
 			cmd.Args = append(cmd.Args, "-conf", tmplDir)
 			cmd.Env = validEnv(tc.omit, tc.overrides)
 
-			output, runErr := cmd.CombinedOutput()
+			var stdout, stderr bytes.Buffer
+
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+
+			runErr := cmd.Run()
 			require.Error(t, runErr)
 			require.NotNil(t, cmd.ProcessState)
 			require.Equal(t, 1, cmd.ProcessState.ExitCode())
-			require.Contains(t, string(output), "account command failed")
-			require.NotContains(t, string(output), "synthetic-marker")
+			require.Empty(t, stdout.String())
+			require.Equal(t, "account command failed stage="+tc.wantStage+"\n", stderr.String())
+			require.NotContains(t, stderr.String(), sentinel)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		writeFile bool
+		args      []string
+		wantStage string
+	}{
+		{name: "bad_args", args: []string{"-bad=" + sentinel}, wantStage: startup.StageArguments},
+		{name: "bad_control", args: []string{"-drain-status", sentinel}, wantStage: startup.StageControl},
+		{name: "missing_conf", args: []string{"-conf", "missing-" + sentinel}, wantStage: startup.StageConfigLoad},
+		{name: "malformed_yaml", body: "data:\n  postgresql:\n    source: postgres://u:" + sentinel + "@localhost/db\n  bad: [", writeFile: true, wantStage: startup.StageConfigLoad},
+		{name: "bad_data_type", body: `{"data":"` + sentinel + `"}`, writeFile: true, wantStage: startup.StageConfigScan},
+		{name: "empty_object", body: `{}`, writeFile: true, wantStage: startup.StageConfigRequired},
+		{name: "empty_dir", wantStage: startup.StageConfigRequired},
+	} {
+		t.Run("startup_stage_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			args := tc.args
+
+			if args == nil {
+				confDir := filepath.Join(dir, "conf")
+				require.NoError(t, os.MkdirAll(confDir, 0o700))
+
+				if tc.writeFile {
+					require.NoError(t, os.WriteFile(filepath.Join(confDir, "config.yaml"), []byte(tc.body), 0o600))
+				}
+
+				args = []string{"-conf", confDir}
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAccountTemplateSubprocessBehavior$", "--")
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Dir = dir
+			cmd.Env = []string{"LARES_ACCOUNT_TMPL_CHILD=1", "GOMAXPROCS=2"}
+
+			var stdout, stderr bytes.Buffer
+
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+
+			runErr := cmd.Run()
+			require.Error(t, runErr)
+			require.NotNil(t, cmd.ProcessState)
+			require.Equal(t, 1, cmd.ProcessState.ExitCode())
+			require.Empty(t, stdout.String())
+			require.Equal(t, "account command failed stage="+tc.wantStage+"\n", stderr.String())
+			require.NotContains(t, stderr.String(), sentinel)
 		})
 	}
 

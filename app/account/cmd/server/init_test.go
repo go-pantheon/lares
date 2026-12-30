@@ -92,8 +92,8 @@ func TestInitCommand(t *testing.T) {
 
 			switch tc.stage {
 			case "":
-				require.Contains(t, string(output), "account command failed")
-				require.NotContains(t, string(output), "stage=")
+				require.Equal(t, "account command failed stage=config_required\n", string(output))
+				require.NotContains(t, string(output), "account init failed")
 			case "network_preflight":
 				const want = "account init network first=invalid_ip last=invalid_ip attempts=0 driver=none\naccount init failed stage=network_preflight\n"
 
