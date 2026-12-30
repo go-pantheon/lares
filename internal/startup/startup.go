@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 
 	"github.com/go-kratos/kratos/v3/config"
+	"github.com/go-kratos/kratos/v3/registry"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 const (
@@ -28,7 +30,31 @@ const (
 	StageRun            = "run"
 )
 
-var ErrStartupPanic = errors.New("startup panic recovered")
+var (
+	ErrStartupPanic = errors.New("startup panic recovered")
+
+	redisLoggerOnce sync.Once
+
+	runtimeLogGate struct {
+		mu   sync.Mutex
+		open func()
+	}
+)
+
+type safeRedisLogger struct{}
+
+func (safeRedisLogger) Printf(ctx context.Context, _ string, _ ...interface{}) {
+	slog.WarnContext(ctx, "redis client warning")
+}
+
+// InitRedisLogger replaces go-redis's default stderr logger once with a
+// sanitized slog adapter that never logs raw addresses, DSNs, or errors.
+// It must be called before first Redis use and is never swapped concurrently.
+func InitRedisLogger() {
+	redisLoggerOnce.Do(func() {
+		goredis.SetLogger(safeRedisLogger{})
+	})
+}
 
 // LogState captures default slog and stdlib log settings for restoration.
 type LogState struct {
@@ -78,6 +104,77 @@ func (s LogState) RestoreWithLogger(logger *slog.Logger) {
 		log.SetFlags(s.flags)
 		log.SetOutput(s.out)
 	}
+}
+
+// ArmRuntimeLogs registers the process-level opener that restores runtime logs
+// once registration and AfterStart succeed. Call the returned disarm func when
+// serving exits to clear any unused registration.
+func ArmRuntimeLogs(open func()) func() {
+	runtimeLogGate.mu.Lock()
+	runtimeLogGate.open = open
+	runtimeLogGate.mu.Unlock()
+
+	return func() {
+		runtimeLogGate.mu.Lock()
+		runtimeLogGate.open = nil
+		runtimeLogGate.mu.Unlock()
+	}
+}
+
+// OpenRuntimeLogs invokes and clears the armed runtime log opener, if any.
+func OpenRuntimeLogs() {
+	runtimeLogGate.mu.Lock()
+	fn := runtimeLogGate.open
+	runtimeLogGate.open = nil
+	runtimeLogGate.mu.Unlock()
+
+	if fn != nil {
+		fn()
+	}
+}
+
+// WrapRegistrar wraps an inner registrar to observe genuine Register success
+// and guard against retirement races even when an outer lifecycle wrapper
+// swallows Register errors.
+func WrapRegistrar(rr registry.Registrar) (registry.Registrar, func() bool) {
+	if rr == nil {
+		return nil, func() bool { return false }
+	}
+
+	tr := &trackingRegistrar{inner: rr}
+
+	return tr, func() bool {
+		return tr.registered.Load() && !tr.retired.Load()
+	}
+}
+
+type trackingRegistrar struct {
+	inner      registry.Registrar
+	registered atomic.Bool
+	retired    atomic.Bool
+}
+
+func (r *trackingRegistrar) Register(ctx context.Context, s *registry.ServiceInstance) error {
+	if err := r.inner.Register(ctx, s); err != nil {
+		return err
+	}
+
+	r.registered.Store(true)
+
+	return nil
+}
+
+func (r *trackingRegistrar) Deregister(ctx context.Context, s *registry.ServiceInstance) error {
+	r.retired.Store(true)
+
+	return r.inner.Deregister(ctx, s)
+}
+
+// AdmissionOpenable reports whether an admission state permits opening runtime
+// logs after inner registration succeeded (without requiring a transient ready
+// snapshot, while rejecting failed or retiring states).
+func AdmissionOpenable(state string) bool {
+	return state != "failed" && state != "draining" && state != "drained"
 }
 
 // SnapshotSource wraps a Kratos config.Source for one-shot snapshot loading
@@ -164,8 +261,8 @@ func NewGatedLogger(initFn func() *slog.Logger) (serviceLogger, gatedLogger *slo
 	serviceLogger = initFn()
 
 	// xlog.Init installs serviceLogger as slog.Default(). Keep default slog and
-	// stdlib log silent until dependency initialization completes so failures and
-	// cleanup cannot emit raw errors or xlog config attributes.
+	// stdlib log silent until dependency initialization and registration complete
+	// so failures and cleanup cannot emit raw errors or xlog config attributes.
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 	log.SetOutput(io.Discard)
 

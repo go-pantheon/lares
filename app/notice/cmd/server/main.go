@@ -31,6 +31,14 @@ import (
 )
 
 func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, logger *slog.Logger, a *admission.Admission) (*kratos.App, func(), error) {
+	if a == nil {
+		return nil, nil, errors.New("invalid notice application configuration")
+	}
+
+	return newAppWithControl(hs, gs, health, label, rr, logger, a, a.ListenControl)
+}
+
+func newAppWithControl(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, logger *slog.Logger, a *admission.Admission, listenControl func() (func(), error)) (*kratos.App, func(), error) {
 	if label == nil || label.Zone > math.MaxUint8 || health == nil || a == nil {
 		return nil, nil, errors.New("invalid notice application configuration")
 	}
@@ -61,10 +69,12 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(grpcURL)
 
-	cleanup, err := a.ListenControl()
+	cleanup, err := listenControl()
 	if err != nil {
 		return nil, nil, err
 	}
+
+	trackedRR, registered := startup.WrapRegistrar(rr)
 
 	opts := a.Registration(admission.Label{
 		Service: label.Service,
@@ -74,12 +84,21 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 		Node:    label.Node,
 	}, httpURL, grpcURL)
 	opts = append(opts, kratos.Logger(logger))
-	opts = append(opts, a.Lifecycle(rr, health, hs, gs)...)
+	opts = append(opts, a.Lifecycle(trackedRR, health, hs, gs)...)
+	opts = append(opts, kratos.AfterStart(func(ctx context.Context) error {
+		if ctx.Err() == nil && registered() && startup.AdmissionOpenable(a.Status().State) {
+			startup.OpenRuntimeLogs()
+		}
+
+		return nil
+	}))
 
 	return kratos.New(opts...), cleanup, nil
 }
 
 func main() {
+	startup.InitRedisLogger()
+
 	args := os.Args[1:]
 	if len(args) > 0 && strings.HasPrefix(args[0], "-drain") {
 		exitOnStageError(startup.StageControl, controlCommand(args, os.Stdout, admission.Control))
@@ -216,8 +235,11 @@ func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, logState startup.L
 
 	defer cleanup()
 
-	openLogs()
-	logState.RestoreWithLogger(serviceLogger)
+	disarm := startup.ArmRuntimeLogs(func() {
+		openLogs()
+		logState.RestoreWithLogger(serviceLogger)
+	})
+	defer disarm()
 
 	if err := app.Run(); err != nil {
 		return startup.StageRun, err

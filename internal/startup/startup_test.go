@@ -14,6 +14,7 @@ import (
 	"github.com/go-kratos/kratos/v3/config"
 	"github.com/go-kratos/kratos/v3/config/env"
 	"github.com/go-kratos/kratos/v3/config/file"
+	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/stretchr/testify/require"
 )
 
@@ -196,6 +197,7 @@ func TestNewGatedLoggerSuppressesStartupAndRestoresRuntime(t *testing.T) {
 	derived.Error("startup-secret-derived")
 	slog.Error("startup-secret-default")
 	log.Print("startup-secret-std")
+	safeRedisLogger{}.Printf(t.Context(), "bad redis %s", "127.0.0.1:LARES_R57_SENTINEL:6379")
 	require.Empty(t, buf.String())
 
 	open()
@@ -203,9 +205,72 @@ func TestNewGatedLoggerSuppressesStartupAndRestoresRuntime(t *testing.T) {
 
 	derived.Info("runtime-business-ok")
 	slog.Info("runtime-default-ok")
+	safeRedisLogger{}.Printf(t.Context(), "bad redis %s", "127.0.0.1:LARES_R57_SENTINEL:6379")
 	require.Contains(t, buf.String(), "runtime-business-ok")
 	require.Contains(t, buf.String(), "runtime-default-ok")
+	require.Contains(t, buf.String(), "redis client warning")
 	require.NotContains(t, buf.String(), "startup-secret")
+	require.NotContains(t, buf.String(), "LARES_R57_SENTINEL")
+}
+
+type stubRegistrar struct {
+	regErr   error
+	deregErr error
+}
+
+func (r *stubRegistrar) Register(context.Context, *registry.ServiceInstance) error {
+	return r.regErr
+}
+
+func (r *stubRegistrar) Deregister(context.Context, *registry.ServiceInstance) error {
+	return r.deregErr
+}
+
+func TestWrapRegistrarAndAdmissionOpenable(t *testing.T) {
+	t.Parallel()
+
+	nilRR, nilOK := WrapRegistrar(nil)
+	require.Nil(t, nilRR)
+	require.False(t, nilOK())
+
+	failRR, failOK := WrapRegistrar(&stubRegistrar{regErr: errors.New("register failed")})
+	require.Error(t, failRR.Register(t.Context(), &registry.ServiceInstance{}))
+	require.False(t, failOK())
+
+	okRR, ok := WrapRegistrar(&stubRegistrar{})
+	require.False(t, ok())
+	require.NoError(t, okRR.Register(t.Context(), &registry.ServiceInstance{}))
+	require.True(t, ok())
+	require.NoError(t, okRR.Deregister(t.Context(), &registry.ServiceInstance{}))
+	require.False(t, ok())
+
+	for _, s := range []string{"starting", "ready", "unavailable"} {
+		require.True(t, AdmissionOpenable(s), s)
+	}
+
+	for _, s := range []string{"failed", "draining", "drained"} {
+		require.False(t, AdmissionOpenable(s), s)
+	}
+}
+
+func TestArmRuntimeLogsAndInitRedisLogger(t *testing.T) {
+	t.Setenv("LARES_STARTUP_SERIAL", "1")
+
+	InitRedisLogger()
+	InitRedisLogger()
+
+	calls := 0
+	disarm := ArmRuntimeLogs(func() { calls++ })
+
+	OpenRuntimeLogs()
+	OpenRuntimeLogs()
+	disarm()
+	require.Equal(t, 1, calls)
+
+	disarm2 := ArmRuntimeLogs(func() { calls++ })
+	disarm2()
+	OpenRuntimeLogs()
+	require.Equal(t, 1, calls)
 }
 
 func TestRecoverStartupAndWriteFailure(t *testing.T) {

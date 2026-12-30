@@ -35,6 +35,10 @@ import (
 )
 
 func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, logger *slog.Logger, admission *server.Admission) (*kratos.App, func(), error) {
+	return newAppWithControl(hs, gs, health, label, rr, logger, admission, admission.ListenControl)
+}
+
+func newAppWithControl(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, logger *slog.Logger, admission *server.Admission, listenControl func() (func(), error)) (*kratos.App, func(), error) {
 	health.HandleFunc("/readyz", admission.Ready)
 	// Endpoint binds the actual Kratos listener. Register business endpoints only.
 	if _, err := health.Endpoint(); err != nil {
@@ -57,19 +61,30 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(grpcURL)
 
-	cleanup, err := admission.ListenControl()
+	cleanup, err := listenControl()
 	if err != nil {
 		return nil, nil, err
 	}
 
+	trackedRR, registered := startup.WrapRegistrar(rr)
+
 	opts := admission.Registration(label, httpURL, grpcURL)
 	opts = append(opts, kratos.Logger(logger))
-	opts = append(opts, admission.Lifecycle(rr, health, hs, gs)...)
+	opts = append(opts, admission.Lifecycle(trackedRR, health, hs, gs)...)
+	opts = append(opts, kratos.AfterStart(func(ctx context.Context) error {
+		if ctx.Err() == nil && registered() && startup.AdmissionOpenable(admission.Status().State) {
+			startup.OpenRuntimeLogs()
+		}
+
+		return nil
+	}))
 
 	return kratos.New(opts...), cleanup, nil
 }
 
 func main() {
+	startup.InitRedisLogger()
+
 	args := os.Args[1:]
 	if len(args) > 0 && strings.HasPrefix(args[0], "-drain") {
 		exitOnStageError(startup.StageControl, controlCommand(args, os.Stdout, server.Control))
@@ -80,7 +95,7 @@ func main() {
 	diagnostic := raw == "init" || (os.Getenv("PANTHEON_NODE") == "account-init" && present && raw != "verify")
 
 	// Keep default slog and stdlib log silenced throughout startup until
-	// normal serving restores the runtime logger, avoiding raw config/DSN leaks.
+	// registration and AfterStart succeed, avoiding raw config/DSN leaks.
 	logState := startup.SilenceLogs()
 
 	stage, err := runWithLogState(args, raw, present, logState)
@@ -284,8 +299,11 @@ func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, sc *conf.Secret, l
 
 	defer cleanup()
 
-	openLogs()
-	logState.RestoreWithLogger(serviceLogger)
+	disarm := startup.ArmRuntimeLogs(func() {
+		openLogs()
+		logState.RestoreWithLogger(serviceLogger)
+	})
+	defer disarm()
 
 	if err := app.Run(); err != nil {
 		return startup.StageRun, err

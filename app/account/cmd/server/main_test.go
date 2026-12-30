@@ -8,8 +8,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-kratos/kratos/v3/transport/http"
+	"github.com/go-pantheon/fabrica-kit/xlog"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/security/aes"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
@@ -585,6 +588,14 @@ func TestAccountTemplateSubprocessBehavior(t *testing.T) {
 		{name: "verify_rejects_whitespace_redis_addr", overrides: map[string]string{"PANTHEON_REDIS_ADDR": "   "}, wantStage: startup.StageConfigRequired},
 		{name: "verify_rejects_missing_secrets_without_leaking", omit: "PANTHEON_TOKEN_KEY", wantStage: startup.StageDependencyInit},
 		{name: "verify_rejects_missing_postgres_database", omit: "PANTHEON_POSTGRES_DATABASE", wantStage: startup.StageDependencyInit},
+		{
+			name: "verify_rejects_bad_redis_addr_without_goredis_stderr_leak",
+			overrides: map[string]string{
+				"PANTHEON_REDIS_ADDR":         "127.0.0.1:" + sentinel + ":6379",
+				"PANTHEON_REDIS_DIAL_TIMEOUT": "0.1s",
+			},
+			wantStage: startup.StageDependencyInit,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -687,4 +698,170 @@ func TestAccountTemplateSubprocessBehavior(t *testing.T) {
 		require.Equal(t, 1, cmd.ProcessState.ExitCode())
 		require.Equal(t, "account init failed stage=batch\n", string(output))
 	})
+}
+
+type gateTestRegistrar struct {
+	registerFn func(context.Context, *registry.ServiceInstance) error
+}
+
+func (r gateTestRegistrar) Register(ctx context.Context, s *registry.ServiceInstance) error {
+	if r.registerFn != nil {
+		return r.registerFn(ctx, s)
+	}
+
+	return nil
+}
+
+func (gateTestRegistrar) Deregister(context.Context, *registry.ServiceInstance) error {
+	return nil
+}
+
+func TestAccountRuntimeLogGate(t *testing.T) {
+	t.Parallel()
+
+	const sentinel = "LARES_R57_SENTINEL"
+
+	if mode := os.Getenv("LARES_ACCOUNT_GATE_CHILD"); mode != "" {
+		startup.InitRedisLogger()
+
+		logState := startup.SilenceLogs()
+		a := server.NewAdmission()
+		label := &conf.Label{
+			Service: "lares.account.interface",
+			Profile: sentinel + "-profile",
+			Version: "v0.0.1",
+			Color:   "local",
+			Zone:    1,
+			Node:    sentinel + "-node",
+		}
+
+		serviceLogger, gatedLogger, openLogs := startup.NewGatedLogger(func() *slog.Logger {
+			return xlog.Init("json", "info", label.Profile, label.Color, label.Service, label.Version, label.Node)
+		})
+
+		opened := make(chan struct{})
+		disarm := startup.ArmRuntimeLogs(func() {
+			openLogs()
+			logState.RestoreWithLogger(serviceLogger)
+			close(opened)
+		})
+
+		var rr registry.Registrar
+
+		switch mode {
+		case "register_fail":
+			rr = gateTestRegistrar{registerFn: func(context.Context, *registry.ServiceInstance) error {
+				return context.DeadlineExceeded
+			}}
+		case "retire_before_open":
+			rr = gateTestRegistrar{registerFn: func(context.Context, *registry.ServiceInstance) error {
+				a.Drain(a.ID())
+
+				return nil
+			}}
+		case "register_ok":
+			rr = gateTestRegistrar{}
+		}
+
+		const addr = "127.0.0.1:0"
+
+		app, cleanup, err := newAppWithControl(
+			http.NewServer(http.Address(addr)),
+			grpc.NewServer(grpc.Address(addr)),
+			health.NewServer(addr),
+			label,
+			rr,
+			gatedLogger,
+			a,
+			func() (func(), error) { return func() {}, nil },
+		)
+		if err != nil {
+			disarm()
+			exitOnStageError(startup.StageDependencyInit, err)
+		}
+
+		stopCh := make(chan struct{})
+
+		if mode == "register_ok" || mode == "retire_before_open" {
+			signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM)
+
+			go func() {
+				if mode == "register_ok" {
+					<-opened
+					slog.Info("runtime-default-restored")
+					gatedLogger.Info("runtime-gated-restored")
+				}
+
+				time.Sleep(30 * time.Millisecond)
+
+				ticker := time.NewTicker(20 * time.Millisecond)
+				defer ticker.Stop()
+
+				for {
+					select {
+					case <-stopCh:
+						return
+					case <-ticker.C:
+						_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+					}
+				}
+			}()
+		}
+
+		runErr := app.Run()
+
+		close(stopCh)
+		cleanup()
+		disarm()
+
+		if runErr != nil {
+			exitOnStageError(startup.StageRun, runErr)
+		}
+
+		os.Exit(0)
+	}
+
+	exe, err := os.Executable()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		mode       string
+		wantExit   int
+		wantStderr string
+		wantOpen   bool
+	}{
+		{mode: "register_fail", wantExit: 1, wantStderr: "account command failed stage=run\n", wantOpen: false},
+		{mode: "retire_before_open", wantExit: 0, wantStderr: "", wantOpen: false},
+		{mode: "register_ok", wantExit: 0, wantStderr: "", wantOpen: true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAccountRuntimeLogGate$")
+			cmd.Env = []string{"LARES_ACCOUNT_GATE_CHILD=" + tc.mode, "GOMAXPROCS=2"}
+
+			var stdout, stderr bytes.Buffer
+
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+
+			runErr := cmd.Run()
+			require.NotNil(t, cmd.ProcessState)
+			require.Equal(t, tc.wantExit, cmd.ProcessState.ExitCode())
+			require.Equal(t, tc.wantStderr, stderr.String())
+
+			if tc.wantOpen {
+				require.NoError(t, runErr)
+				require.Contains(t, stdout.String(), "runtime-default-restored")
+				require.Contains(t, stdout.String(), "runtime-gated-restored")
+			} else {
+				require.Empty(t, stdout.String())
+				require.NotContains(t, stdout.String(), sentinel)
+				require.NotContains(t, stderr.String(), sentinel)
+			}
+		})
+	}
 }
