@@ -170,7 +170,7 @@ func loadAccountTemplate(t *testing.T, tmplDir string) (*conf.Bootstrap, *conf.R
 	return &bc, &rc, &sc
 }
 
-func captureRegistrationInstance(t *testing.T, a *server.Admission, bc *conf.Bootstrap, httpURL, grpcURL *url.URL, extra ...kratos.Option) *registry.ServiceInstance {
+func captureRegistrationInstance(t *testing.T, a *server.Admission, bc *conf.Bootstrap, httpURL, grpcURL *url.URL) *registry.ServiceInstance {
 	t.Helper()
 
 	capReg := &captureRegistrar{}
@@ -179,7 +179,6 @@ func captureRegistrationInstance(t *testing.T, a *server.Admission, bc *conf.Boo
 	defer cancel()
 
 	opts := a.Registration(bc.Label, httpURL, grpcURL)
-	opts = append(opts, extra...)
 	opts = append(opts,
 		kratos.Context(ctx),
 		kratos.Registrar(capReg),
@@ -279,8 +278,20 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 
 		require.NoError(t, validateAccountEndpoints(bc.Server.Http.Addr, bc.Server.Grpc.Addr))
 
-		hs := http.NewServer(http.Address(bc.Server.Http.Addr))
-		gs := grpc.NewServer(grpc.Address(bc.Server.Grpc.Addr))
+		var lc net.ListenConfig
+
+		httpLis, err := lc.Listen(t.Context(), "tcp", bc.Server.Http.Addr)
+		require.NoError(t, err)
+
+		defer func() { require.NoError(t, httpLis.Close()) }()
+
+		grpcLis, err := lc.Listen(t.Context(), "tcp", bc.Server.Grpc.Addr)
+		require.NoError(t, err)
+
+		defer func() { require.NoError(t, grpcLis.Close()) }()
+
+		hs := http.NewServer(http.Address(bc.Server.Http.Addr), http.Listener(httpLis))
+		gs := grpc.NewServer(grpc.Address(bc.Server.Grpc.Addr), grpc.Listener(grpcLis))
 
 		httpURL, err := hs.Endpoint()
 		require.NoError(t, err)
@@ -289,7 +300,7 @@ func TestAccountTemplateScanAndRegistrationContract(t *testing.T) {
 		require.NoError(t, err)
 
 		a := server.NewAdmission()
-		inst := captureRegistrationInstance(t, a, bc, httpURL, grpcURL, kratos.Server(hs, gs))
+		inst := captureRegistrationInstance(t, a, bc, httpURL, grpcURL)
 		require.Equal(t, []string{"http://127.0.0.1:8100", "grpc://127.0.0.1:9100"}, inst.Endpoints)
 
 		accepted, err := checkRegistrationAdmission(t, a, inst, rc)
