@@ -2,7 +2,6 @@ package v1
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -17,7 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (s *AccountInterface) genLoginInfo(ctx context.Context, account *domain.Account, isRegister bool, state, color string) (info *v1.LoginInfo, err error) {
+func (s *AccountInterface) genLoginInfo(ctx context.Context, account *domain.Account, isRegister bool, state string) (info *v1.LoginInfo, err error) {
 	if account == nil || !validUID(account.Id) || uint32(account.Zone) != profile.Zone() {
 		return nil, xerrors.APIDBFailed("invalid account identity")
 	}
@@ -35,7 +34,7 @@ func (s *AccountInterface) genLoginInfo(ctx context.Context, account *domain.Acc
 		return nil, accountError(err)
 	}
 
-	if info.Token, info.TokenTimeout, err = s.genToken(account, color); err != nil {
+	if info.Token, info.TokenTimeout, err = s.genToken(account); err != nil {
 		return nil, accountError(err)
 	}
 
@@ -44,9 +43,9 @@ func (s *AccountInterface) genLoginInfo(ctx context.Context, account *domain.Acc
 	return
 }
 
-func (s *AccountInterface) genToken(account *domain.Account, color string) (token string, expiredTime int64, err error) {
-	if s.sid <= 0 {
-		return "", 0, xerrors.APIDBFailed("invalid server id")
+func (s *AccountInterface) genToken(account *domain.Account) (token string, expiredTime int64, err error) {
+	if s.sid <= 0 || !ValidAuthorizedColor(s.color) {
+		return "", 0, xerrors.APIDBFailed("invalid auth domain")
 	}
 
 	rand, err := xrand.RandAlphaNumString(RandLength)
@@ -62,7 +61,7 @@ func (s *AccountInterface) genToken(account *domain.Account, color string) (toke
 		Rand:      rand,
 		ServerId:  s.sid,
 		Location:  int32(profile.Zone()),
-		Color:     getAccountColor(account, color),
+		Color:     s.color,
 		Status:    gatev1.OnlineStatus_ONLINE_STATUS_GATE,
 	}
 
@@ -118,13 +117,4 @@ func unmarshalSession(secret string) (session *v1.Session, err error) {
 	}
 
 	return session, nil
-}
-
-func getAccountColor(account *domain.Account, color string) string {
-	color = strings.TrimSpace(color)
-	if len(color) > 0 {
-		return color
-	}
-
-	return account.DefaultColor
 }

@@ -24,28 +24,35 @@ const (
 type AccountInterface struct {
 	v1.UnimplementedAccountInterfaceServer
 
-	log *slog.Logger
-	ac  *biz.AccountUseCase
-	sid int64
+	log   *slog.Logger
+	ac    *biz.AccountUseCase
+	sid   int64
+	color string
 }
 
 func NewAccountInterface(logger *slog.Logger, ac *biz.AccountUseCase) *AccountInterface {
 	return &AccountInterface{
-		log: logger.With("module", "account/interface/account/v1"),
-		ac:  ac,
-		sid: DefaultSID,
+		log:   logger.With("module", "account/interface/account/v1"),
+		ac:    ac,
+		sid:   DefaultSID,
+		color: defaultAuthorizedColor(),
 	}
 }
 
-func NewAccountInterfaceWithSID(logger *slog.Logger, ac *biz.AccountUseCase, sid ServerID) (*AccountInterface, error) {
+func NewAccountInterfaceWithScope(logger *slog.Logger, ac *biz.AccountUseCase, sid ServerID, color AuthorizedColor) (*AccountInterface, error) {
 	if sid <= 0 {
 		return nil, ErrInvalidSID
 	}
 
+	if !ValidAuthorizedColor(string(color)) {
+		return nil, ErrInvalidColor
+	}
+
 	return &AccountInterface{
-		log: logger.With("module", "account/interface/account/v1"),
-		ac:  ac,
-		sid: int64(sid),
+		log:   logger.With("module", "account/interface/account/v1"),
+		ac:    ac,
+		sid:   int64(sid),
+		color: string(color),
 	}, nil
 }
 
@@ -127,7 +134,7 @@ func (s *AccountInterface) Refresh(ctx context.Context, req *v1.RefreshRequest) 
 }
 
 func (s *AccountInterface) Token(ctx context.Context, req *v1.TokenRequest) (*v1.TokenResponse, error) {
-	if err := s.validateRequestSID(ctx); err != nil {
+	if err := s.validateRequestScope(ctx, req.GetColor()); err != nil {
 		return nil, err
 	}
 
@@ -136,7 +143,7 @@ func (s *AccountInterface) Token(ctx context.Context, req *v1.TokenRequest) (*v1
 		return nil, err
 	}
 
-	token, tokenTimeout, err := s.genToken(account, req.Color)
+	token, tokenTimeout, err := s.genToken(account)
 	if err != nil {
 		return nil, accountError(err)
 	}

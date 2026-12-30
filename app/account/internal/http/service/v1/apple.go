@@ -17,18 +17,17 @@ import (
 const _callback = "lares://go-pantheon.io/auth"
 
 func (s *AccountInterface) AppleLogin(ctx context.Context, req *v1.AppleLoginRequest) (*v1.AppleLoginResponse, error) {
-	if err := s.validateRequestSID(ctx); err != nil {
+	if err := s.validateRequestScope(ctx, req.GetColor()); err != nil {
 		return nil, err
 	}
 
 	var (
 		token   = strings.TrimSpace(req.Token)
 		appleId = strings.TrimSpace(req.AppleId)
-		color   = strings.TrimSpace(req.Color)
 	)
 
 	if len(token) > 0 {
-		info, err := s.tokenLogin(ctx, token, appleId, color)
+		info, err := s.tokenLogin(ctx, token, appleId)
 		if err != nil {
 			return nil, err
 		}
@@ -37,7 +36,7 @@ func (s *AccountInterface) AppleLogin(ctx context.Context, req *v1.AppleLoginReq
 	}
 
 	if len(appleId) > 0 {
-		info, err := s.appleIdLogin(ctx, appleId, color)
+		info, err := s.appleIdLogin(ctx, appleId)
 		if err != nil {
 			return nil, err
 		}
@@ -48,13 +47,13 @@ func (s *AccountInterface) AppleLogin(ctx context.Context, req *v1.AppleLoginReq
 	return nil, xerrors.APIParamInvalid("token or appleId is empty")
 }
 
-func (s *AccountInterface) tokenLogin(ctx context.Context, token, appleId, color string) (*v1.LoginInfo, error) {
+func (s *AccountInterface) tokenLogin(ctx context.Context, token, appleId string) (*v1.LoginInfo, error) {
 	account, isRegister, state, err := s.ac.LoginByAppleToken(ctx, token, appleId, ip.GetClientIP(ctx))
 	if err != nil {
 		return nil, accountError(err)
 	}
 
-	info, err := s.genLoginInfo(ctx, account, isRegister, state, color)
+	info, err := s.genLoginInfo(ctx, account, isRegister, state)
 	if err != nil {
 		return nil, err
 	}
@@ -62,13 +61,13 @@ func (s *AccountInterface) tokenLogin(ctx context.Context, token, appleId, color
 	return info, nil
 }
 
-func (s *AccountInterface) appleIdLogin(ctx context.Context, appleId string, color string) (*v1.LoginInfo, error) {
+func (s *AccountInterface) appleIdLogin(ctx context.Context, appleId string) (*v1.LoginInfo, error) {
 	account, state, err := s.ac.LoginByAppleId(ctx, appleId)
 	if err != nil {
 		return nil, accountError(err)
 	}
 
-	return s.genLoginInfo(ctx, account, false, state, color)
+	return s.genLoginInfo(ctx, account, false, state)
 }
 
 func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.AppleLoginCallbackRequest) (*v1.AppleLoginCallbackResponse, error) {
@@ -107,7 +106,7 @@ func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.Apple
 		return s.appleCallbackFail(ctx, writer, request, errCode), nil
 	}
 
-	info, err := s.genLoginInfo(ctx, account, isRegister, state, "")
+	info, err := s.genLoginInfo(ctx, account, isRegister, state)
 	if err != nil {
 		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_UNSPECIFIED), nil
 	}

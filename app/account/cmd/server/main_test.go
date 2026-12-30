@@ -907,4 +907,20 @@ func TestServeSIDStartupValidation(t *testing.T) {
 		require.Equal(t, startup.StageConfigRequired, stage, bad)
 		require.NotContains(t, serveErr.Error(), "bad-sid-sentinel", bad)
 	}
+
+	for _, badColor := range []string{"", " ", " blue", "blue ", "Blue", "1blue", "-blue", "blue_1", "bad-COLOR-sentinel", strings.Repeat("a", 33)} {
+		clearAccountTemplateEnv(t)
+
+		for k, v := range baseAccountTemplateEnv() {
+			t.Setenv(k, v)
+		}
+
+		t.Setenv("PANTHEON_COLOR", badColor)
+
+		bc, rc, sc := loadAccountTemplate(t, tmplDir)
+		stage, serveErr := serve(bc, rc, sc)
+		require.Error(t, serveErr, badColor)
+		require.Equal(t, startup.StageConfigRequired, stage, badColor)
+		require.NotContains(t, serveErr.Error(), "bad-COLOR-sentinel", badColor)
+	}
 }

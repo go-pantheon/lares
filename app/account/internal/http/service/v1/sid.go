@@ -5,9 +5,11 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/go-kratos/kratos/v3/transport"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
+	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 )
 
@@ -20,7 +22,50 @@ const (
 // ServerID is the startup-bound canonical positive server ID wired into AccountInterface.
 type ServerID int64
 
-var ErrInvalidSID = errors.New("invalid server id")
+// AuthorizedColor is the startup-bound canonical color wired into AccountInterface.
+type AuthorizedColor string
+
+var (
+	ErrInvalidSID   = errors.New("invalid server id")
+	ErrInvalidColor = errors.New("invalid color")
+)
+
+// ValidAuthorizedColor checks the frozen color grammar aligned with Janus: ^[a-z][a-z0-9-]{0,31}$.
+func ValidAuthorizedColor(color string) bool {
+	if len(color) == 0 || len(color) > 32 {
+		return false
+	}
+
+	if color[0] < 'a' || color[0] > 'z' {
+		return false
+	}
+
+	for i := 1; i < len(color); i++ {
+		c := color[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// ParseAuthorizedColor validates a startup-bound canonical deployment color.
+func ParseAuthorizedColor(raw string) (AuthorizedColor, error) {
+	if !ValidAuthorizedColor(raw) {
+		return "", ErrInvalidColor
+	}
+
+	return AuthorizedColor(raw), nil
+}
+
+func defaultAuthorizedColor() string {
+	if c := profile.Color(); ValidAuthorizedColor(c) {
+		return c
+	}
+
+	return profile.ColorLocal
+}
 
 // ParseCanonicalSID parses a canonical positive base-10 int64 string without sign,
 // whitespace, or leading zero.
@@ -78,6 +123,39 @@ func (s *AccountInterface) ServerID() int64 {
 	}
 
 	return s.sid
+}
+
+func (s *AccountInterface) AuthorizedColor() string {
+	if s == nil || !ValidAuthorizedColor(s.color) {
+		return defaultAuthorizedColor()
+	}
+
+	return s.color
+}
+
+func (s *AccountInterface) validateRequestColor(raw string) error {
+	if !ValidAuthorizedColor(s.color) {
+		return xerrors.APIDBFailed("invalid authorized color")
+	}
+
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+
+	if trimmed != s.color {
+		return xerrors.APIParamInvalid("invalid color")
+	}
+
+	return nil
+}
+
+func (s *AccountInterface) validateRequestScope(ctx context.Context, color string) error {
+	if err := s.validateRequestSID(ctx); err != nil {
+		return err
+	}
+
+	return s.validateRequestColor(color)
 }
 
 func (s *AccountInterface) validateRequestSID(ctx context.Context) error {

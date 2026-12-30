@@ -19,6 +19,6 @@ import (
 	"github.com/google/wire"
 )
 
-func initApp(*conf.Server, *conf.Label, *conf.Registry, *conf.Data, *conf.Platform, ifacev1.ServerID, *slog.Logger, *health.Server) (*kratos.App, func(), error) {
+func initApp(*conf.Server, *conf.Label, *conf.Registry, *conf.Data, *conf.Platform, ifacev1.ServerID, ifacev1.AuthorizedColor, *slog.Logger, *health.Server) (*kratos.App, func(), error) {
 	panic(wire.Build(data.ProviderSet, server.ProviderSet, http.ProviderSet, admin.ProviderSet, newApp))
 }

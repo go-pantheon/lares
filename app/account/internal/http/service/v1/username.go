@@ -18,13 +18,12 @@ const (
 )
 
 func (s *AccountInterface) UsernameRegister(ctx context.Context, req *v1.UsernameRegisterRequest) (*v1.UsernameRegisterResponse, error) {
-	if err := s.validateRequestSID(ctx); err != nil {
+	if err := s.validateRequestScope(ctx, req.GetColor()); err != nil {
 		return nil, err
 	}
 
 	name := strings.TrimSpace(req.Username)
 	password := strings.TrimSpace(req.Password)
-	color := strings.TrimSpace(req.Color)
 
 	if l := utf8.RuneCountInString(name); l < minUsernameLength || l > maxUsernameLength {
 		return nil, xerrors.APIParamInvalid("invalid username length")
@@ -39,7 +38,7 @@ func (s *AccountInterface) UsernameRegister(ctx context.Context, req *v1.Usernam
 		return nil, accountError(err)
 	}
 
-	info, err := s.genLoginInfo(ctx, account, true, "", color)
+	info, err := s.genLoginInfo(ctx, account, true, "")
 	if err != nil {
 		return nil, err
 	}
@@ -50,20 +49,19 @@ func (s *AccountInterface) UsernameRegister(ctx context.Context, req *v1.Usernam
 }
 
 func (s *AccountInterface) UsernameLogin(ctx context.Context, req *v1.UsernameLoginRequest) (*v1.UsernameLoginResponse, error) {
-	if err := s.validateRequestSID(ctx); err != nil {
+	if err := s.validateRequestScope(ctx, req.GetColor()); err != nil {
 		return nil, err
 	}
 
 	name := strings.TrimSpace(req.Username)
 	password := strings.TrimSpace(req.Password)
-	color := strings.TrimSpace(req.Color)
 
 	account, err := s.ac.GetByUsernameAndPassword(ctx, name, password)
 	if err != nil {
 		return nil, accountError(err)
 	}
 
-	info, err := s.genLoginInfo(ctx, account, false, "", color)
+	info, err := s.genLoginInfo(ctx, account, false, "")
 	if err != nil {
 		return nil, err
 	}

@@ -268,6 +268,11 @@ func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, sc *conf.Secret, l
 			return startup.StageConfigRequired, errors.New("redis address is required")
 		}
 
+		authColor, err := ifacev1.ParseAuthorizedColor(bc.Label.Color)
+		if err != nil {
+			return startup.StageConfigRequired, err
+		}
+
 		profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
 
 		if err := xtime.InitSimple(bc.Label.Language); err != nil {
@@ -292,7 +297,7 @@ func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, sc *conf.Secret, l
 
 		var initErr error
 
-		app, cleanup, initErr = initApp(bc.Server, bc.Label, rc, bc.Data, bc.Platform, sid, gatedLogger, health.NewServer(bc.Server.Health))
+		app, cleanup, initErr = initApp(bc.Server, bc.Label, rc, bc.Data, bc.Platform, sid, authColor, gatedLogger, health.NewServer(bc.Server.Health))
 		if initErr != nil {
 			return startup.StageDependencyInit, initErr
 		}

@@ -209,7 +209,7 @@ func startHarness(ctx context.Context, sid ifacev1.ServerID, tokenKey string) (*
 		return nil, err
 	}
 
-	iface, err := ifacev1.NewAccountInterfaceWithSID(logger, uc, sid)
+	iface, err := ifacev1.NewAccountInterfaceWithScope(logger, uc, sid, ifacev1.AuthorizedColor(demoColor))
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +429,15 @@ func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidO
 		return sidOutput{}, err
 	}
 
+	wrongColorReg := &interfacev1.UsernameRegisterRequest{
+		Username: demoUsername,
+		Password: demoPassword,
+		Color:    "green",
+	}
+	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/username/register", wrongColorReg, [][]string{{sidText}}); err != nil {
+		return sidOutput{}, err
+	}
+
 	var regResp interfacev1.UsernameRegisterResponse
 	if err := h.postAccepted(ctx, "/accounts/v1/username/register", regReq, &regResp, sidText); err != nil {
 		return sidOutput{}, err
@@ -478,6 +487,15 @@ func (h *demoHarness) executeSIDFlow(ctx context.Context, tokenKey string) (sidO
 		Color:     demoColor,
 	}
 	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/token", tokenReq, badHeaders); err != nil {
+		return sidOutput{}, err
+	}
+
+	wrongColorTok := &interfacev1.TokenRequest{
+		AccountId: loginInfo.GetAccountId(),
+		Session:   loginInfo.GetSession(),
+		Color:     "green",
+	}
+	if err := h.verifyRejectedBeforeRepo(ctx, "/accounts/v1/token", wrongColorTok, [][]string{{sidText}}); err != nil {
 		return sidOutput{}, err
 	}
 

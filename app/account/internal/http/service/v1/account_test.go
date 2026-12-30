@@ -38,6 +38,12 @@ func (r *sessionRepo) GetById(_ context.Context, uid int64) (*domain.Account, er
 func sessionService(t *testing.T, repo *sessionRepo) (*AccountInterface, *aes.Cipher) {
 	t.Helper()
 
+	return sessionServiceWithScope(t, repo, ServerID(DefaultSID), AuthorizedColor(profile.ColorLocal))
+}
+
+func sessionServiceWithScope(t *testing.T, repo *sessionRepo, sid ServerID, color AuthorizedColor) (*AccountInterface, *aes.Cipher) {
+	t.Helper()
+
 	cfg := &conf.Secret{TokenKey: strings.Repeat("T", 32), SessionKey: strings.Repeat("S", 32), PlatformKey: strings.Repeat("P", 32)}
 	require.NoError(t, security.Init(cfg))
 
@@ -48,7 +54,10 @@ func sessionService(t *testing.T, repo *sessionRepo) (*AccountInterface, *aes.Ci
 	ac, err := biz.NewAccountUseCase(logger, domain.NewAccountDomain(logger, repo), domain.NewUsernameDomain(logger, repo), nil, nil, nil)
 	require.NoError(t, err)
 
-	return NewAccountInterface(logger, ac), cipher
+	svc, err := NewAccountInterfaceWithScope(logger, ac, sid, color)
+	require.NoError(t, err)
+
+	return svc, cipher
 }
 
 func (r *sessionRepo) GetByUsername(_ context.Context, name string) (*domain.Account, error) {
@@ -98,7 +107,8 @@ func TestAccountSessionExchange(t *testing.T) {
 	t.Parallel()
 
 	repo := new(sessionRepo)
-	svc, cipher := sessionService(t, repo)
+	localSvc, _ := sessionServiceWithScope(t, repo, ServerID(DefaultSID), AuthorizedColor(profile.ColorLocal))
+	svc, cipher := sessionServiceWithScope(t, repo, ServerID(DefaultSID), AuthorizedColor("blue"))
 	ctx := t.Context()
 	zone := uint8(profile.Zone())
 
@@ -107,12 +117,20 @@ func TestAccountSessionExchange(t *testing.T) {
 		require.NoError(t, err)
 
 		repo.account = &domain.Account{Id: uid, Zone: zone, DefaultColor: "default"}
-		login, err := svc.genLoginInfo(ctx, repo.account, false, "", "")
+		login, err := svc.genLoginInfo(ctx, repo.account, false, "")
 		require.NoError(t, err)
 
 		decoded, err := xid.DecodeID(login.AccountId)
 		require.NoError(t, err)
 		require.Equal(t, uid, decoded)
+
+		// On a "local" deployment, requesting " blue " on a legacy "default" account
+		// must fail before any repository lookup.
+		repo.ids = nil
+		rejected, err := localSvc.Token(ctx, &api.TokenRequest{AccountId: login.AccountId, Session: login.Session, Color: " blue "})
+		require.ErrorIs(t, err, xerrors.ErrAPIParamInvalid)
+		require.Nil(t, rejected)
+		require.Empty(t, repo.ids)
 
 		start := time.Now()
 		refreshed, err := svc.Refresh(ctx, &api.RefreshRequest{AccountId: login.AccountId, Session: login.Session})
@@ -120,6 +138,7 @@ func TestAccountSessionExchange(t *testing.T) {
 
 		issued, err := svc.Token(ctx, &api.TokenRequest{AccountId: login.AccountId, Session: refreshed.Session, Color: " blue "})
 		require.NoError(t, err)
+		require.Equal(t, "default", repo.account.DefaultColor)
 
 		for _, ss := range []struct {
 			value   string

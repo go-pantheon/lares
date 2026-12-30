@@ -14,6 +14,7 @@ import (
 
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-net/http/protohttp"
 	"github.com/go-pantheon/fabrica-util/security/aes"
 	"github.com/go-pantheon/fabrica-util/xid"
@@ -63,11 +64,29 @@ func TestParseAndResolveSID(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidSID, bad)
 	}
 
-	_, err = NewAccountInterfaceWithSID(slog.Default(), nil, 0)
+	_, err = NewAccountInterfaceWithScope(slog.Default(), nil, 0, AuthorizedColor("blue"))
 	require.ErrorIs(t, err, ErrInvalidSID)
 
-	_, err = NewAccountInterfaceWithSID(slog.Default(), nil, -7)
+	_, err = NewAccountInterfaceWithScope(slog.Default(), nil, -7, AuthorizedColor("blue"))
 	require.ErrorIs(t, err, ErrInvalidSID)
+
+	for _, okColor := range []string{"local", "blue", "qa", "canary-1", "a" + strings.Repeat("b", 31)} {
+		require.True(t, ValidAuthorizedColor(okColor), okColor)
+
+		parsedColor, parseErr := ParseAuthorizedColor(okColor)
+		require.NoError(t, parseErr, okColor)
+		require.Equal(t, AuthorizedColor(okColor), parsedColor, okColor)
+	}
+
+	for _, badColor := range []string{"", " ", " blue", "blue ", "Blue", "1blue", "-blue", "blue_1", strings.Repeat("a", 33)} {
+		require.False(t, ValidAuthorizedColor(badColor), badColor)
+
+		_, parseErr := ParseAuthorizedColor(badColor)
+		require.ErrorIs(t, parseErr, ErrInvalidColor, badColor)
+
+		_, ctorErr := NewAccountInterfaceWithScope(slog.Default(), nil, ServerID(1), AuthorizedColor(badColor))
+		require.ErrorIs(t, ctorErr, ErrInvalidColor, badColor)
+	}
 }
 
 type sidTrackingRepo struct {
@@ -114,9 +133,10 @@ func TestAccountHTTPSIDHeaderEnforcementAndTokenServerID(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	svc, err := NewAccountInterfaceWithSID(logger, uc, ServerID(7))
+	svc, err := NewAccountInterfaceWithScope(logger, uc, ServerID(7), AuthorizedColor("blue"))
 	require.NoError(t, err)
 	require.Equal(t, int64(7), svc.ServerID())
+	require.Equal(t, "blue", svc.AuthorizedColor())
 
 	srv := khttp.NewServer(protohttp.JSON)
 	api.RegisterAccountInterfaceHTTPServer(srv, svc)
@@ -167,6 +187,20 @@ func TestAccountHTTPSIDHeaderEnforcementAndTokenServerID(t *testing.T) {
 		require.Zero(t, repo.lookupCalls, name)
 	}
 
+	// Wrong color on register must reject BEFORE any write or lookup and never leak raw input.
+	for _, badColor := range []string{"local", "green", "Blue", "sentinel-bad-color"} {
+		rec := doReq("/accounts/v1/username/register", &api.UsernameRegisterRequest{
+			Username: regReq.Username,
+			Password: regReq.Password,
+			Color:    badColor,
+		}, []string{"7"})
+		require.Equal(t, http.StatusBadRequest, rec.Code, badColor)
+		require.Empty(t, rec.Header().Get(HeaderSID), badColor)
+		require.NotContains(t, rec.Body.String(), "sentinel-bad-color", badColor)
+		require.Zero(t, repo.createCalls, badColor)
+		require.Zero(t, repo.lookupCalls, badColor)
+	}
+
 	// Matching canonical header registers, echoes x-pantheon-sid, and issues positive ServerId=7 token.
 	rec := doReq("/accounts/v1/username/register", regReq, []string{"7"})
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -213,7 +247,38 @@ func TestAccountHTTPSIDHeaderEnforcementAndTokenServerID(t *testing.T) {
 	require.Equal(t, int64(7), loginToken.ServerId)
 	require.Equal(t, "blue", loginToken.Color)
 
-	// Token reissue rejects bad headers before lookup, and succeeds with matching or omitted header.
+	// Legacy DefaultColor (e.g. "qa" or "default") is preserved untouched while signing deployment's fixed "blue".
+	repo.account.DefaultColor = "qa"
+
+	for _, reqColor := range []string{"", "   ", " blue "} {
+		okLogin := doReq("/accounts/v1/username/login", &api.UsernameLoginRequest{
+			Username: regReq.Username,
+			Password: regReq.Password,
+			Color:    reqColor,
+		}, nil)
+		require.Equal(t, http.StatusOK, okLogin.Code, reqColor)
+		require.Equal(t, "7", okLogin.Header().Get(HeaderSID), reqColor)
+
+		var lResp api.UsernameLoginResponse
+
+		require.NoError(t, protojson.Unmarshal(okLogin.Body.Bytes(), &lResp))
+		lt := decodeToken(lResp.GetInfo().GetToken())
+		require.Equal(t, int64(7), lt.ServerId, reqColor)
+		require.Equal(t, "blue", lt.Color, reqColor)
+		require.Equal(t, "qa", repo.account.DefaultColor, reqColor)
+	}
+
+	// Wrong color on login and token reissue rejects BEFORE repo lookup.
+	beforeLookups = repo.lookupCalls
+	badColorLogin := doReq("/accounts/v1/username/login", &api.UsernameLoginRequest{
+		Username: regReq.Username,
+		Password: regReq.Password,
+		Color:    "qa",
+	}, []string{"7"})
+	require.Equal(t, http.StatusBadRequest, badColorLogin.Code)
+	require.Equal(t, beforeLookups, repo.lookupCalls)
+
+	// Token reissue rejects bad headers and wrong color before lookup, and succeeds with matching, empty, or whitespace color.
 	tokReq := &api.TokenRequest{
 		AccountId: loginResp.GetInfo().GetAccountId(),
 		Session:   loginResp.GetInfo().GetSession(),
@@ -224,16 +289,31 @@ func TestAccountHTTPSIDHeaderEnforcementAndTokenServerID(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, badTok.Code)
 	require.Equal(t, beforeLookups, repo.lookupCalls)
 
-	okTok := doReq("/accounts/v1/token", tokReq, []string{"7"})
-	require.Equal(t, http.StatusOK, okTok.Code)
-	require.Equal(t, "7", okTok.Header().Get(HeaderSID))
+	badColorTok := doReq("/accounts/v1/token", &api.TokenRequest{
+		AccountId: loginResp.GetInfo().GetAccountId(),
+		Session:   loginResp.GetInfo().GetSession(),
+		Color:     "qa",
+	}, []string{"7"})
+	require.Equal(t, http.StatusBadRequest, badColorTok.Code)
+	require.Equal(t, beforeLookups, repo.lookupCalls)
 
 	var tokResp api.TokenResponse
 
-	require.NoError(t, protojson.Unmarshal(okTok.Body.Bytes(), &tokResp))
-	reissued := decodeToken(tokResp.GetToken())
-	require.Equal(t, int64(7), reissued.ServerId)
-	require.Equal(t, "blue", reissued.Color)
+	for _, reqColor := range []string{"", "   ", " blue "} {
+		okTok := doReq("/accounts/v1/token", &api.TokenRequest{
+			AccountId: loginResp.GetInfo().GetAccountId(),
+			Session:   loginResp.GetInfo().GetSession(),
+			Color:     reqColor,
+		}, []string{"7"})
+		require.Equal(t, http.StatusOK, okTok.Code, reqColor)
+		require.Equal(t, "7", okTok.Header().Get(HeaderSID), reqColor)
+
+		require.NoError(t, protojson.Unmarshal(okTok.Body.Bytes(), &tokResp))
+		reissued := decodeToken(tokResp.GetToken())
+		require.Equal(t, int64(7), reissued.ServerId, reqColor)
+		require.Equal(t, "blue", reissued.Color, reqColor)
+		require.Equal(t, "qa", repo.account.DefaultColor, reqColor)
+	}
 
 	// Refresh also rejects wrong header before lookup and echoes SID on success.
 	refReq := &api.RefreshRequest{
@@ -254,15 +334,67 @@ func TestAccountHTTPSIDHeaderEnforcementAndTokenServerID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, repo.account.Id, decodedUID)
 
-	// Apple login and callback also reject wrong x-pantheon-sid before any account repo call.
+	// Apple login rejects wrong SID and wrong color before any account repo or platform call.
 	beforeCreates, beforeLookups := repo.createCalls, repo.lookupCalls
 	badApple := doReq("/accounts/v1/apple/login", &api.AppleLoginRequest{AppleId: "apple-1", Color: "blue"}, []string{"1"})
 	require.Equal(t, http.StatusBadRequest, badApple.Code)
 	require.Empty(t, badApple.Header().Get(HeaderSID))
+
+	badAppleColor := doReq("/accounts/v1/apple/login", &api.AppleLoginRequest{AppleId: "apple-1", Color: "green"}, []string{"7"})
+	require.Equal(t, http.StatusBadRequest, badAppleColor.Code)
+	require.Empty(t, badAppleColor.Header().Get(HeaderSID))
 
 	badCb := doReq("/accounts/v1/apple/login/callback", &api.AppleLoginCallbackRequest{Code: "code-1"}, []string{"1"})
 	require.Equal(t, http.StatusSeeOther, badCb.Code)
 	require.Equal(t, _callback+"?e=CODE_ERR_PARAM", badCb.Header().Get("Location"))
 	require.Equal(t, beforeCreates, repo.createCalls)
 	require.Equal(t, beforeLookups, repo.lookupCalls)
+}
+
+//nolint:paralleltest // verifies DEV mode disables Google/Facebook before color/SID validation.
+func TestAccountDevModePriorityAndLocalVsBlueColorIsolation(t *testing.T) {
+	prevService := profile.ServiceName()
+	prevProfile := profile.Profile()
+	prevColor := profile.Color()
+	prevZone := profile.Zone()
+	prevVersion := profile.Version()
+	prevNode := profile.NodeName()
+
+	t.Cleanup(func() {
+		profile.Init(prevService, prevProfile, prevColor, prevZone, prevVersion, prevNode)
+	})
+
+	profile.Init("lares.account.interface", profile.ProfileDev, "blue", prevZone, "v0.0.1", "node-0")
+
+	repo := &sidTrackingRepo{}
+	logger := slog.New(slog.DiscardHandler)
+	uc, err := biz.NewAccountUseCase(
+		logger,
+		domain.NewAccountDomain(logger, repo),
+		domain.NewUsernameDomain(logger, repo),
+		nil, nil, nil,
+	)
+	require.NoError(t, err)
+
+	svc, err := NewAccountInterfaceWithScope(logger, uc, ServerID(7), AuthorizedColor("blue"))
+	require.NoError(t, err)
+
+	// DEV disabled check keeps priority over wrong color.
+	_, err = svc.GoogleLogin(t.Context(), &api.GoogleLoginRequest{Token: "tok", Color: "wrong"})
+	require.ErrorIs(t, err, xerrors.ErrAPIStatusIllegal)
+
+	_, err = svc.FacebookLogin(t.Context(), &api.FacebookLoginRequest{Token: "tok", Color: "wrong"})
+	require.ErrorIs(t, err, xerrors.ErrAPIStatusIllegal)
+
+	// Non-DEV Google/Facebook reject wrong color BEFORE any platform/repo call.
+	profile.Init("lares.account.interface", profile.ProfileProd, "blue", prevZone, "v0.0.1", "node-0")
+
+	_, err = svc.GoogleLogin(t.Context(), &api.GoogleLoginRequest{Token: "tok", Color: "local"})
+	require.ErrorIs(t, err, xerrors.ErrAPIParamInvalid)
+
+	_, err = svc.FacebookLogin(t.Context(), &api.FacebookLoginRequest{Token: "tok", Color: "local"})
+	require.ErrorIs(t, err, xerrors.ErrAPIParamInvalid)
+
+	require.Zero(t, repo.createCalls)
+	require.Zero(t, repo.lookupCalls)
 }

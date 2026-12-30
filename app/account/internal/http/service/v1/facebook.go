@@ -15,12 +15,11 @@ func (s *AccountInterface) FacebookLogin(ctx context.Context, req *v1.FacebookLo
 		return nil, xerrors.APIStatusIllegal("facebook login is disabled in dev mode")
 	}
 
-	if err := s.validateRequestSID(ctx); err != nil {
+	if err := s.validateRequestScope(ctx, req.GetColor()); err != nil {
 		return nil, err
 	}
 
 	token := strings.TrimSpace(req.Token)
-	color := strings.TrimSpace(req.Color)
 
 	if len(token) == 0 {
 		return nil, xerrors.APIParamInvalid("token is empty")
@@ -31,7 +30,7 @@ func (s *AccountInterface) FacebookLogin(ctx context.Context, req *v1.FacebookLo
 		return nil, accountError(err)
 	}
 
-	info, err := s.genLoginInfo(ctx, account, isRegister, "", color)
+	info, err := s.genLoginInfo(ctx, account, isRegister, "")
 	if err != nil {
 		return nil, err
 	}
