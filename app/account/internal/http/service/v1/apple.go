@@ -17,6 +17,10 @@ import (
 const _callback = "lares://go-pantheon.io/auth"
 
 func (s *AccountInterface) AppleLogin(ctx context.Context, req *v1.AppleLoginRequest) (*v1.AppleLoginResponse, error) {
+	if err := s.validateRequestSID(ctx); err != nil {
+		return nil, err
+	}
+
 	var (
 		token   = strings.TrimSpace(req.Token)
 		appleId = strings.TrimSpace(req.AppleId)
@@ -86,6 +90,10 @@ func (s *AccountInterface) AppleLoginCallback(ctx context.Context, req *v1.Apple
 	)
 
 	if len(code) == 0 {
+		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_PARAM), nil
+	}
+
+	if err := s.validateRequestSID(ctx); err != nil {
 		return s.appleCallbackFail(ctx, writer, request, v1.AppleLoginCallbackResponse_CODE_ERR_PARAM), nil
 	}
 

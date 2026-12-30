@@ -5,4 +5,4 @@ import (
 	"github.com/google/wire"
 )
 
-var ProviderSet = wire.NewSet(v1.NewAccountInterface)
+var ProviderSet = wire.NewSet(v1.NewAccountInterfaceWithSID)

@@ -15,6 +15,10 @@ func (s *AccountInterface) FacebookLogin(ctx context.Context, req *v1.FacebookLo
 		return nil, xerrors.APIStatusIllegal("facebook login is disabled in dev mode")
 	}
 
+	if err := s.validateRequestSID(ctx); err != nil {
+		return nil, err
+	}
+
 	token := strings.TrimSpace(req.Token)
 	color := strings.TrimSpace(req.Color)
 

@@ -23,6 +23,7 @@ import (
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/security/aes"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
+	ifacev1 "github.com/go-pantheon/lares/app/account/internal/http/service/v1"
 	"github.com/go-pantheon/lares/app/account/internal/server"
 	"github.com/go-pantheon/lares/internal/admission"
 	"github.com/go-pantheon/lares/internal/startup"
@@ -124,6 +125,7 @@ func clearAccountTemplateEnv(t *testing.T) {
 	t.Helper()
 
 	for _, key := range []string{
+		"PANTHEON_SID",
 		"PANTHEON_SERVICE", "PANTHEON_PROFILE", "PANTHEON_VERSION", "PANTHEON_COLOR",
 		"PANTHEON_NODE", "PANTHEON_LANGUAGE", "PANTHEON_TRACE_ENDPOINT", "PANTHEON_POD_IP",
 		"PANTHEON_POSTGRES_SOURCE", "PANTHEON_POSTGRES_DATABASE",
@@ -863,5 +865,46 @@ func TestAccountRuntimeLogGate(t *testing.T) {
 				require.NotContains(t, stderr.String(), sentinel)
 			}
 		})
+	}
+}
+
+//nolint:paralleltest // mutates process-wide PANTHEON_* env vars.
+func TestServeSIDStartupValidation(t *testing.T) {
+	tmplDir, err := filepath.Abs("../../configs.tmpl")
+	require.NoError(t, err)
+
+	clearAccountTemplateEnv(t)
+
+	sid, err := ifacev1.ResolveSIDFromEnv()
+	require.NoError(t, err)
+	require.Equal(t, ifacev1.ServerID(1), sid)
+
+	for _, valid := range []struct {
+		raw  string
+		want ifacev1.ServerID
+	}{
+		{"1", 1},
+		{"7", 7},
+	} {
+		t.Setenv(ifacev1.EnvSID, valid.raw)
+		got, resolveErr := ifacev1.ResolveSIDFromEnv()
+		require.NoError(t, resolveErr, valid.raw)
+		require.Equal(t, valid.want, got, valid.raw)
+	}
+
+	for _, bad := range []string{"", "0", "01", "07", "+1", "-1", " 7", "7 ", "bad-sid-sentinel", "9223372036854775808"} {
+		clearAccountTemplateEnv(t)
+
+		for k, v := range baseAccountTemplateEnv() {
+			t.Setenv(k, v)
+		}
+
+		t.Setenv(ifacev1.EnvSID, bad)
+
+		bc, rc, sc := loadAccountTemplate(t, tmplDir)
+		stage, serveErr := serve(bc, rc, sc)
+		require.Error(t, serveErr, bad)
+		require.Equal(t, startup.StageConfigRequired, stage, bad)
+		require.NotContains(t, serveErr.Error(), "bad-sid-sentinel", bad)
 	}
 }

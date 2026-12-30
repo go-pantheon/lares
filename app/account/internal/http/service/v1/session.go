@@ -17,7 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (s *AccountInterface) genLoginInfo(_ context.Context, account *domain.Account, isRegister bool, state, color string) (info *v1.LoginInfo, err error) {
+func (s *AccountInterface) genLoginInfo(ctx context.Context, account *domain.Account, isRegister bool, state, color string) (info *v1.LoginInfo, err error) {
 	if account == nil || !validUID(account.Id) || uint32(account.Zone) != profile.Zone() {
 		return nil, xerrors.APIDBFailed("invalid account identity")
 	}
@@ -35,14 +35,20 @@ func (s *AccountInterface) genLoginInfo(_ context.Context, account *domain.Accou
 		return nil, accountError(err)
 	}
 
-	if info.Token, info.TokenTimeout, err = genToken(account, color); err != nil {
+	if info.Token, info.TokenTimeout, err = s.genToken(account, color); err != nil {
 		return nil, accountError(err)
 	}
+
+	s.echoResponseSID(ctx)
 
 	return
 }
 
-func genToken(account *domain.Account, color string) (token string, expiredTime int64, err error) {
+func (s *AccountInterface) genToken(account *domain.Account, color string) (token string, expiredTime int64, err error) {
+	if s.sid <= 0 {
+		return "", 0, xerrors.APIDBFailed("invalid server id")
+	}
+
 	rand, err := xrand.RandAlphaNumString(RandLength)
 	if err != nil {
 		return "", 0, errors.Wrapf(err, "rand string failed")
@@ -54,7 +60,7 @@ func genToken(account *domain.Account, color string) (token string, expiredTime 
 		AccountId: account.Id,
 		Timeout:   expiredTime,
 		Rand:      rand,
-		ServerId:  0,
+		ServerId:  s.sid,
 		Location:  int32(profile.Zone()),
 		Color:     getAccountColor(account, color),
 		Status:    gatev1.OnlineStatus_ONLINE_STATUS_GATE,

@@ -29,6 +29,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/lares/app/account/internal/conf"
 	accountdata "github.com/go-pantheon/lares/app/account/internal/http/data"
+	ifacev1 "github.com/go-pantheon/lares/app/account/internal/http/service/v1"
 	"github.com/go-pantheon/lares/app/account/internal/pkg/security"
 	"github.com/go-pantheon/lares/app/account/internal/server"
 	"github.com/go-pantheon/lares/internal/startup"
@@ -258,6 +259,11 @@ func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, sc *conf.Secret, l
 			return startup.StageConfigRequired, err
 		}
 
+		sid, err := ifacev1.ResolveSIDFromEnv()
+		if err != nil {
+			return startup.StageConfigRequired, err
+		}
+
 		if strings.TrimSpace(bc.Data.GetRedis().GetAddr()) == "" {
 			return startup.StageConfigRequired, errors.New("redis address is required")
 		}
@@ -286,7 +292,7 @@ func serveWithLogState(bc *conf.Bootstrap, rc *conf.Registry, sc *conf.Secret, l
 
 		var initErr error
 
-		app, cleanup, initErr = initApp(bc.Server, bc.Label, rc, bc.Data, bc.Platform, gatedLogger, health.NewServer(bc.Server.Health))
+		app, cleanup, initErr = initApp(bc.Server, bc.Label, rc, bc.Data, bc.Platform, sid, gatedLogger, health.NewServer(bc.Server.Health))
 		if initErr != nil {
 			return startup.StageDependencyInit, initErr
 		}

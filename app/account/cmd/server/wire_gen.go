@@ -24,7 +24,7 @@ import (
 
 // Injectors from wire.go:
 
-func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, platform *conf.Platform, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, platform *conf.Platform, serverID v1.ServerID, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
 	dataData, cleanup, err := data.NewData(confData)
 	if err != nil {
 		return nil, nil, err
@@ -56,7 +56,11 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		cleanup()
 		return nil, nil, err
 	}
-	accountInterface := v1.NewAccountInterface(logger, accountUseCase)
+	accountInterface, err := v1.NewAccountInterfaceWithSID(logger, accountUseCase, serverID)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
 	bizAccountRepo := data3.NewAccountData(dataData, logger)
 	bizAccountUseCase := biz2.NewAccountUseCase(bizAccountRepo, logger)
 	accountAdmin := v1_2.NewAccountAdmin(logger, bizAccountUseCase)

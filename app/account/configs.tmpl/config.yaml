@@ -7,6 +7,7 @@
 #   且注册到 etcd 的业务地址须为非未指定 IP（须通过 PANTHEON_POD_IP 提供，如本机调试 127.0.0.1 或集群 Pod IP）。
 # - 开发者须自行提供外部依赖连接与凭据（PANTHEON_NODE、PANTHEON_POD_IP、PANTHEON_POSTGRES_SOURCE、
 #   PANTHEON_POSTGRES_DATABASE、PANTHEON_REDIS_ADDR，以及 secret.yaml 对应的三个 AES 密钥）；缺项或不可注册地址将在启动/注册阶段被拒绝。
+# - 服务区服号由环境变量 PANTHEON_SID 在启动时固定：未设置默认 1；显式设置（含显式 1）必须为无符号、无空白、无前导零的正十进制 int64，非法值在启动阶段拒绝。
 #
 # 旧模板迁移说明：
 # - 补充 server.health（0.0.0.0:8000）、label.zone（须与已初始化的 public.accounts 区号一致，范围 0..255）及 data.redis.cluster。

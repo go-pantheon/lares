@@ -18,6 +18,10 @@ const (
 )
 
 func (s *AccountInterface) UsernameRegister(ctx context.Context, req *v1.UsernameRegisterRequest) (*v1.UsernameRegisterResponse, error) {
+	if err := s.validateRequestSID(ctx); err != nil {
+		return nil, err
+	}
+
 	name := strings.TrimSpace(req.Username)
 	password := strings.TrimSpace(req.Password)
 	color := strings.TrimSpace(req.Color)
@@ -46,6 +50,10 @@ func (s *AccountInterface) UsernameRegister(ctx context.Context, req *v1.Usernam
 }
 
 func (s *AccountInterface) UsernameLogin(ctx context.Context, req *v1.UsernameLoginRequest) (*v1.UsernameLoginResponse, error) {
+	if err := s.validateRequestSID(ctx); err != nil {
+		return nil, err
+	}
+
 	name := strings.TrimSpace(req.Username)
 	password := strings.TrimSpace(req.Password)
 	color := strings.TrimSpace(req.Color)

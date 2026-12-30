@@ -26,13 +26,27 @@ type AccountInterface struct {
 
 	log *slog.Logger
 	ac  *biz.AccountUseCase
+	sid int64
 }
 
 func NewAccountInterface(logger *slog.Logger, ac *biz.AccountUseCase) *AccountInterface {
 	return &AccountInterface{
 		log: logger.With("module", "account/interface/account/v1"),
 		ac:  ac,
+		sid: DefaultSID,
 	}
+}
+
+func NewAccountInterfaceWithSID(logger *slog.Logger, ac *biz.AccountUseCase, sid ServerID) (*AccountInterface, error) {
+	if sid <= 0 {
+		return nil, ErrInvalidSID
+	}
+
+	return &AccountInterface{
+		log: logger.With("module", "account/interface/account/v1"),
+		ac:  ac,
+		sid: int64(sid),
+	}, nil
 }
 
 func (s *AccountInterface) DevPing(ctx context.Context, req *v1.DevPingRequest) (*v1.DevPingResponse, error) {
@@ -90,6 +104,10 @@ func (s *AccountInterface) sessionAccount(ctx context.Context, encodedID, sessio
 }
 
 func (s *AccountInterface) Refresh(ctx context.Context, req *v1.RefreshRequest) (*v1.RefreshResponse, error) {
+	if err := s.validateRequestSID(ctx); err != nil {
+		return nil, err
+	}
+
 	account, err := s.sessionAccount(ctx, req.GetAccountId(), req.GetSession())
 	if err != nil {
 		return nil, err
@@ -99,6 +117,8 @@ func (s *AccountInterface) Refresh(ctx context.Context, req *v1.RefreshRequest) 
 	if err != nil {
 		return nil, accountError(err)
 	}
+
+	s.echoResponseSID(ctx)
 
 	return &v1.RefreshResponse{
 		Session:        session,
@@ -107,12 +127,16 @@ func (s *AccountInterface) Refresh(ctx context.Context, req *v1.RefreshRequest) 
 }
 
 func (s *AccountInterface) Token(ctx context.Context, req *v1.TokenRequest) (*v1.TokenResponse, error) {
+	if err := s.validateRequestSID(ctx); err != nil {
+		return nil, err
+	}
+
 	account, err := s.sessionAccount(ctx, req.GetAccountId(), req.GetSession())
 	if err != nil {
 		return nil, err
 	}
 
-	token, tokenTimeout, err := genToken(account, req.Color)
+	token, tokenTimeout, err := s.genToken(account, req.Color)
 	if err != nil {
 		return nil, accountError(err)
 	}
@@ -121,6 +145,8 @@ func (s *AccountInterface) Token(ctx context.Context, req *v1.TokenRequest) (*v1
 	if err != nil {
 		return nil, accountError(err)
 	}
+
+	s.echoResponseSID(ctx)
 
 	return &v1.TokenResponse{
 		Token:          token,

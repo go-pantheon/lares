@@ -142,6 +142,7 @@ func TestAccountSessionExchange(t *testing.T) {
 		token := new(gate.AuthToken)
 		require.NoError(t, proto.Unmarshal(data, token))
 		require.Equal(t, uid, token.AccountId)
+		require.Equal(t, DefaultSID, token.ServerId)
 		require.Equal(t, int32(zone), token.Location)
 		require.Equal(t, "blue", token.Color)
 		require.Equal(t, gate.OnlineStatus_ONLINE_STATUS_GATE, token.Status)
