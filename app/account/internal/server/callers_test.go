@@ -46,6 +46,7 @@ func TestParseAdminCallers(t *testing.T) {
 	} {
 		t.Run("invalid_"+raw, func(t *testing.T) {
 			t.Parallel()
+
 			_, err := ParseAdminCallers(raw)
 			require.Error(t, err)
 		})
@@ -93,6 +94,7 @@ func TestAdminCallersUnsetFailsClosed(t *testing.T) {
 
 	conn, err := grpc.NewClient("passthrough:///"+gu.Host, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
+
 	defer func() { require.NoError(t, conn.Close()) }()
 
 	_, err = api.NewAccountAdminClient(conn).List(ctx, &api.ListRequest{PageSize: 9999999})

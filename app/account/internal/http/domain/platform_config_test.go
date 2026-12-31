@@ -16,10 +16,12 @@ import (
 
 func testECKeyPEM(t *testing.T) string {
 	t.Helper()
+
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	der, err := x509.MarshalECPrivateKey(k)
 	require.NoError(t, err)
+
 	return string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}))
 }
 
@@ -50,6 +52,7 @@ func TestPlatformConfigNonDevValidation(t *testing.T) {
 	} {
 		t.Run("apple_"+tc.name, func(t *testing.T) {
 			t.Parallel()
+
 			_, err := NewAppleDomain(logger, &conf.Label{Profile: "PROD"}, &conf.Platform{Apple: tc.cfg}, nil)
 			require.Error(t, err)
 		})
@@ -76,6 +79,7 @@ func TestPlatformConfigNonDevValidation(t *testing.T) {
 	} {
 		t.Run("google_"+tc.name, func(t *testing.T) {
 			t.Parallel()
+
 			_, err := NewGoogleDomain(logger, &conf.Label{Profile: "PROD"}, &conf.Platform{Google: tc.cfg}, nil)
 			require.Error(t, err)
 		})

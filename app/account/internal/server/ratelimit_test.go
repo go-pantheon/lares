@@ -25,12 +25,14 @@ func TestAuthRateLimiterBurstRefillAndBound(t *testing.T) {
 
 	// Refills 1 token after 1s.
 	now = now.Add(time.Second)
+
 	require.True(t, lim.allow("192.0.2.1"))
 	require.False(t, lim.allow("192.0.2.1"))
 
 	// Evicts oldest entry when bucket count reaches maxSize.
 	for i := range 5 {
 		now = now.Add(10 * time.Millisecond)
+
 		require.True(t, lim.allow("192.0.2."+strconv.Itoa(i+10)))
 	}
 

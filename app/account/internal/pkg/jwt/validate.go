@@ -61,6 +61,7 @@ type Validator struct {
 
 func NewValidator(ctx context.Context, saCertURL string, client *http.Client, allowedIssuers ...string) *Validator {
 	issuers := make([]string, 0, len(allowedIssuers))
+
 	for _, iss := range allowedIssuers {
 		if trimmed := strings.TrimSpace(iss); trimmed != "" {
 			issuers = append(issuers, trimmed)

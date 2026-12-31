@@ -460,6 +460,7 @@ func TestPasswordContextCancellationWhileLimiterFull(t *testing.T) {
 	for range maxHashConcurrency {
 		hashLimiter <- struct{}{}
 	}
+
 	defer func() {
 		for range maxHashConcurrency {
 			<-hashLimiter
