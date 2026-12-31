@@ -30,7 +30,7 @@ func TestBusinessListeners(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	adm := admin.NewAccountAdmin(logger, nil)
 	hs := NewHTTPServer(&conf.Label{Profile: "dev"}, cfg, logger, account.NewAccountInterface(logger, nil), adm, a)
-	gs := NewGRPCServer(cfg, logger, adm, a)
+	gs := NewGRPCServerWithCallers(cfg, logger, adm, a, mustLoopbackAdminCallers(t))
 	hu, err := hs.Endpoint()
 	require.NoError(t, err)
 	gu, err := gs.Endpoint()

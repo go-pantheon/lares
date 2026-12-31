@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"log/slog"
-	"math"
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
 	"github.com/go-kratos/kratos/v3/middleware"
@@ -22,10 +21,27 @@ import (
 func NewGRPCServer(c *conf.Server, logger *slog.Logger,
 	v1Admin *v1.AccountAdmin, admission *Admission,
 ) *kgrpc.Server {
+	return NewGRPCServerWithCallers(c, logger, v1Admin, admission, nil)
+}
+
+func NewWiredGRPCServer(c *conf.Server, logger *slog.Logger,
+	v1Admin *v1.AccountAdmin, admission *Admission,
+) (*kgrpc.Server, error) {
+	callers, err := AdminCallersFromEnv()
+	if err != nil {
+		return nil, err
+	}
+
+	return NewGRPCServerWithCallers(c, logger, v1Admin, admission, callers), nil
+}
+
+func NewGRPCServerWithCallers(c *conf.Server, logger *slog.Logger,
+	v1Admin *v1.AccountAdmin, admission *Admission, callers *AdminCallers,
+) *kgrpc.Server {
 	var opts = []kgrpc.ServerOption{
 		kgrpc.UnaryInterceptor(admission.Unary),
 		kgrpc.Middleware(
-			newGRPCMiddleware(admission, newGRPCRequestLogger(logger), newGRPCRecoveryLogger(logger)),
+			newGRPCMiddlewareWithCallers(admission, newGRPCRequestLogger(logger), newGRPCRecoveryLogger(logger), callers),
 		),
 	}
 
@@ -43,9 +59,9 @@ func NewGRPCServer(c *conf.Server, logger *slog.Logger,
 
 	opts = append(opts, kgrpc.Options(
 		grpc.StatsHandler(admission),
-		grpc.InitialConnWindowSize(1<<30),
-		grpc.InitialWindowSize(1<<30),
-		grpc.MaxConcurrentStreams(math.MaxInt32),
+		grpc.InitialConnWindowSize(1<<20),
+		grpc.InitialWindowSize(1<<20),
+		grpc.MaxConcurrentStreams(1024),
 	))
 
 	srv := kgrpc.NewServer(opts...)
@@ -55,6 +71,10 @@ func NewGRPCServer(c *conf.Server, logger *slog.Logger,
 }
 
 func newGRPCMiddleware(admission *Admission, requestLogger, recoveryLogger *slog.Logger) middleware.Middleware {
+	return newGRPCMiddlewareWithCallers(admission, requestLogger, recoveryLogger, allowAllTestCallers())
+}
+
+func newGRPCMiddlewareWithCallers(admission *Admission, requestLogger, recoveryLogger *slog.Logger, callers *AdminCallers) middleware.Middleware {
 	return middleware.Chain(
 		admission.recorder().middleware(),
 		recovery.Recovery(recovery.WithLogger(recoveryLogger)),
@@ -62,6 +82,7 @@ func newGRPCMiddleware(admission *Admission, requestLogger, recoveryLogger *slog
 		tracing.Server(),
 		metrics.Server(),
 		logging.Server(requestLogger),
+		callers.Unary,
 	)
 }
 

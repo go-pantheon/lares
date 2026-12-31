@@ -10,7 +10,7 @@ import (
 	"github.com/google/wire"
 )
 
-var ProviderSet = wire.NewSet(NewAdmission, NewHTTPServer, NewGRPCServer, NewRegistrar)
+var ProviderSet = wire.NewSet(NewAdmission, NewHTTPServer, NewWiredGRPCServer, NewRegistrar)
 
 func NewRegistrar(cfg *conf.Registry, store *data.Data, a *Admission) (registry.Registrar, func(), error) {
 	var inner *admission.Admission

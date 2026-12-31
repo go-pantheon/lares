@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -36,16 +37,29 @@ const maxHashConcurrency = 4
 
 var hashLimiter = make(chan struct{}, maxHashConcurrency)
 
-func argon2IDKey(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
-	hashLimiter <- struct{}{}
-	defer func() { <-hashLimiter }()
+func argon2IDKey(ctx context.Context, password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	return argon2.IDKey(password, salt, time, memory, threads, keyLen)
+	select {
+	case hashLimiter <- struct{}{}:
+		defer func() { <-hashLimiter }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	return argon2.IDKey(password, salt, time, memory, threads, keyLen), nil
 }
 
 // HashPassword uses the Argon2id algorithm to hash the password
 // Returns a formatted hash string that contains all the information needed for verification
 func HashPassword(password string) (string, error) {
+	return HashPasswordContext(context.Background(), password)
+}
+
+// HashPasswordContext hashes password with Argon2id while respecting ctx cancellation when acquiring a hash slot.
+func HashPasswordContext(ctx context.Context, password string) (string, error) {
 	// Use default parameters
 	params := DefaultArgon2Params()
 
@@ -56,7 +70,8 @@ func HashPassword(password string) (string, error) {
 	}
 
 	// Calculate hash using Argon2id
-	hash := argon2IDKey(
+	hash, err := argon2IDKey(
+		ctx,
 		[]byte(password),
 		salt,
 		params.Time,
@@ -64,6 +79,9 @@ func HashPassword(password string) (string, error) {
 		params.Threads,
 		params.KeyLength,
 	)
+	if err != nil {
+		return "", err
+	}
 
 	// Encode parameters and hash result into a storable format
 	// Format: $argon2id$v=19$m=19456,t=2,p=1$[salt]$[hash]
@@ -82,6 +100,11 @@ func HashPassword(password string) (string, error) {
 // VerifyPassword verifies plaintext password against stored hash
 // Supports checking old format hash but uses Argon2id for verification
 func VerifyPassword(password, storedHash string) (bool, error) {
+	return VerifyPasswordContext(context.Background(), password, storedHash)
+}
+
+// VerifyPasswordContext verifies password against storedHash while respecting ctx cancellation when acquiring a hash slot.
+func VerifyPasswordContext(ctx context.Context, password, storedHash string) (bool, error) {
 	// If not Argon2id hash format, return error
 	if len(storedHash) <= 9 || storedHash[0:9] != "$argon2id" {
 		return false, errors.New("unsupported hash format, system uses Argon2id algorithm")
@@ -94,7 +117,8 @@ func VerifyPassword(password, storedHash string) (bool, error) {
 	}
 
 	// Calculate hash using same parameters
-	calcHash := argon2IDKey(
+	calcHash, err := argon2IDKey(
+		ctx,
 		[]byte(password),
 		salt,
 		params.Time,
@@ -102,6 +126,9 @@ func VerifyPassword(password, storedHash string) (bool, error) {
 		params.Threads,
 		params.KeyLength,
 	)
+	if err != nil {
+		return false, err
+	}
 
 	// Use constant time comparison to resist timing attacks
 	return subtle.ConstantTimeCompare(hash, calcHash) == 1, nil

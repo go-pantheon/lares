@@ -19,7 +19,7 @@ func (uc *AccountUseCase) CreateByUsername(ctx context.Context, username, pwd, i
 		return nil, err
 	}
 
-	hashPwd, err := security.HashPassword(pwd)
+	hashPwd, err := security.HashPasswordContext(ctx, pwd)
 	if err != nil {
 		return nil, err
 	}
@@ -47,8 +47,16 @@ func (uc *AccountUseCase) GetByUsernameAndPassword(ctx context.Context, name, pw
 		return nil, err
 	}
 
-	valid, err := security.VerifyPassword(pwd, po.PasswordHash)
-	if err != nil || !valid {
+	valid, err := security.VerifyPasswordContext(ctx, pwd, po.PasswordHash)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+
+		return nil, xerrors.ErrAPIAuthFailed
+	}
+
+	if !valid {
 		return nil, xerrors.ErrAPIAuthFailed
 	}
 

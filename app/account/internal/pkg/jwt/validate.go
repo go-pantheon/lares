@@ -54,15 +54,35 @@ type jwk struct {
 }
 
 type Validator struct {
-	certGetter *cacheCertGetter
-	saCertsURL string
+	certGetter     *cacheCertGetter
+	saCertsURL     string
+	allowedIssuers []string
 }
 
-func NewValidator(ctx context.Context, saCertURL string, client *http.Client) *Validator {
-	return &Validator{saCertsURL: saCertURL, certGetter: newCacheCertGetter(client)}
+func NewValidator(ctx context.Context, saCertURL string, client *http.Client, allowedIssuers ...string) *Validator {
+	issuers := make([]string, 0, len(allowedIssuers))
+	for _, iss := range allowedIssuers {
+		if trimmed := strings.TrimSpace(iss); trimmed != "" {
+			issuers = append(issuers, trimmed)
+		}
+	}
+
+	return &Validator{
+		saCertsURL:     saCertURL,
+		certGetter:     newCacheCertGetter(client),
+		allowedIssuers: issuers,
+	}
 }
 
 func (v *Validator) Validate(ctx context.Context, idToken string, audience string) (*Payload, error) {
+	if strings.TrimSpace(audience) == "" {
+		return nil, errors.Errorf("idtoken: audience is required")
+	}
+
+	if len(v.allowedIssuers) == 0 {
+		return nil, errors.Errorf("idtoken: allowed issuers are required")
+	}
+
 	jwt, err := parseJWT(idToken)
 	if err != nil {
 		return nil, err
@@ -83,11 +103,15 @@ func (v *Validator) Validate(ctx context.Context, idToken string, audience strin
 		return nil, err
 	}
 
-	if audience != "" && payload.Audience != audience {
+	if payload.Audience != audience {
 		return nil, errors.Errorf("idtoken: audience provided does not match aud claim in the JWT")
 	}
 
-	if time.Now().Unix() > payload.Expires {
+	if !v.issuerAllowed(payload.Issuer) {
+		return nil, errors.Errorf("idtoken: issuer claim in the JWT is not allowed")
+	}
+
+	if payload.Expires <= 0 || time.Now().Unix() >= payload.Expires {
 		return nil, errors.Errorf("idtoken: token expired")
 	}
 
@@ -101,6 +125,20 @@ func (v *Validator) Validate(ctx context.Context, idToken string, audience strin
 	}
 
 	return payload, nil
+}
+
+func (v *Validator) issuerAllowed(iss string) bool {
+	if iss == "" {
+		return false
+	}
+
+	for _, allowed := range v.allowedIssuers {
+		if iss == allowed {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (v *Validator) validateRS256(ctx context.Context, keyID string, hashedContent []byte, sig []byte) error {

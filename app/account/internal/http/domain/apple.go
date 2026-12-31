@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -57,13 +58,18 @@ func NewAppleDomain(logger *slog.Logger, label *conf.Label, c *conf.Platform, re
 			DisableKeepAlives:   false,
 		},
 	}
-	do.validator = xjwt.NewValidator(context.Background(), c.Apple.AppleSaCertsUrl, do.cli)
+	do.validator = xjwt.NewValidator(context.Background(), c.Apple.AppleSaCertsUrl, do.cli, do.conf.Iss)
 
 	if profile.IsDevStr(label.Profile) {
 		do.priKey, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		do.log.Info("use mock apple login client")
 
 		return do, nil
+	}
+
+	if strings.TrimSpace(do.conf.AudApp) == "" || strings.TrimSpace(do.conf.AudWeb) == "" ||
+		strings.TrimSpace(do.conf.Iss) == "" || strings.TrimSpace(do.conf.AppleSaCertsUrl) == "" {
+		return nil, xerrors.APIPlatformAuthFailed("missing required apple jwt configuration")
 	}
 
 	do.priKey, err = jwt.ParseECPrivateKeyFromPEM([]byte(do.conf.Secret))

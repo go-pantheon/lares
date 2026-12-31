@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -36,6 +37,10 @@ func NewGoogleDomain(logger *slog.Logger, label *conf.Label, c *conf.Platform, r
 		do.log.Info("use mock google login client")
 
 		return do, nil
+	}
+
+	if strings.TrimSpace(do.conf.Aud) == "" || (strings.TrimSpace(do.conf.Iss1) == "" && strings.TrimSpace(do.conf.Iss2) == "") {
+		return nil, xerrors.APIPlatformAuthFailed("missing required google jwt configuration")
 	}
 
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{

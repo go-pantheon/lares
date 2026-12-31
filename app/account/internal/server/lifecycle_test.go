@@ -66,7 +66,7 @@ func TestAccountLifecycleAdapterStartupDrainAndStop(t *testing.T) {
 	adm := admin.NewAccountAdmin(logger, nil)
 	label := &conf.Label{Service: "lares.account.interface", Profile: "DEV", Color: "local", Version: "v0.0.1", Node: "account"}
 	hs := NewHTTPServer(label, cfg, logger, account.NewAccountInterface(logger, nil), adm, a)
-	gs := NewGRPCServer(cfg, logger, adm, a)
+	gs := NewGRPCServerWithCallers(cfg, logger, adm, a, mustLoopbackAdminCallers(t))
 	h := health.NewServer("127.0.0.1:0")
 	h.HandleFunc("/readyz", a.Ready)
 
@@ -158,7 +158,7 @@ func TestAccountLifecycleAdapterRegisterFailureClosesAdmission(t *testing.T) {
 	adm := admin.NewAccountAdmin(logger, nil)
 	label := &conf.Label{Service: "lares.account.interface", Profile: "DEV", Color: "local", Version: "v0.0.1", Node: "account"}
 	hs := NewHTTPServer(label, cfg, logger, account.NewAccountInterface(logger, nil), adm, a)
-	gs := NewGRPCServer(cfg, logger, adm, a)
+	gs := NewGRPCServerWithCallers(cfg, logger, adm, a, mustLoopbackAdminCallers(t))
 	h := health.NewServer("127.0.0.1:0")
 
 	regErr := errors.New("registration failed")

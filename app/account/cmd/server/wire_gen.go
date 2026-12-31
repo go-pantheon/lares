@@ -66,7 +66,11 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	accountAdmin := v1_2.NewAccountAdmin(logger, bizAccountUseCase)
 	admission := server.NewAdmission()
 	httpServer := server.NewHTTPServer(label, confServer, logger, accountInterface, accountAdmin, admission)
-	grpcServer := server.NewGRPCServer(confServer, logger, accountAdmin, admission)
+	grpcServer, err := server.NewWiredGRPCServer(confServer, logger, accountAdmin, admission)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
 	registrar, cleanup2, err := server.NewRegistrar(registry, dataData, admission)
 	if err != nil {
 		cleanup()

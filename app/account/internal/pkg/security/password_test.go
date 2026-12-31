@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -449,6 +450,36 @@ func TestHashPasswordBoundedConcurrency(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
+}
+
+//nolint:paralleltest // Acquires all slots in package-level hashLimiter.
+func TestPasswordContextCancellationWhileLimiterFull(t *testing.T) {
+	storedHash, err := HashPassword("secret_password")
+	require.NoError(t, err)
+
+	for range maxHashConcurrency {
+		hashLimiter <- struct{}{}
+	}
+	defer func() {
+		for range maxHashConcurrency {
+			<-hashLimiter
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = HashPasswordContext(ctx, "secret_password")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 500*time.Millisecond)
+
+	cCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+
+	ok, err := VerifyPasswordContext(cCtx, "secret_password", storedHash)
+	require.False(t, ok)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // Benchmark tests

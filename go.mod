@@ -6,9 +6,9 @@ require (
 	github.com/go-kratos/kratos/contrib/otel/v3 v3.0.0-20260626125723-668db92c2c00
 	github.com/go-kratos/kratos/contrib/registry/etcd/v3 v3.0.0-20260626125723-668db92c2c00
 	github.com/go-kratos/kratos/v3 v3.0.0
-	github.com/go-pantheon/fabrica-kit v0.0.24
-	github.com/go-pantheon/fabrica-net v0.0.24
-	github.com/go-pantheon/fabrica-util v0.0.34
+	github.com/go-pantheon/fabrica-kit v0.0.25
+	github.com/go-pantheon/fabrica-net v0.0.29
+	github.com/go-pantheon/fabrica-util v0.0.36
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/google/wire v0.7.0
 	github.com/huandu/facebook/v2 v2.9.2

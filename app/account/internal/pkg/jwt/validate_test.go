@@ -25,6 +25,7 @@ import (
 const (
 	keyID        = "1234"
 	testAudience = "test-audience"
+	testIssuer   = "https://appleid.apple.com"
 )
 
 func TestValidateRS256(t *testing.T) {
@@ -88,7 +89,7 @@ func TestValidateRS256(t *testing.T) {
 				}),
 			}
 
-			v := NewValidator(context.Background(), testAppleSACertsURL, client)
+			v := NewValidator(context.Background(), testAppleSACertsURL, client, testIssuer)
 			payload, err := v.Validate(context.Background(), idToken, testAudience)
 
 			if tt.wantErr {
@@ -137,7 +138,7 @@ func commonToken(t *testing.T, alg string) *jwt {
 	}
 
 	payload := Payload{
-		Issuer:   "example.com",
+		Issuer:   testIssuer,
 		Audience: testAudience,
 		Expires:  time.Now().Unix() + 1000,
 	}
@@ -157,3 +158,46 @@ func commonToken(t *testing.T, alg string) *jwt {
 type RoundTripFn func(req *http.Request) *http.Response
 
 func (f RoundTripFn) RoundTrip(req *http.Request) (*http.Response, error) { return f(req), nil }
+
+func TestValidateAudAndIssuerEnforcement(t *testing.T) {
+	t.Parallel()
+
+	idToken, pk := createRS256JWT(t)
+	client := &http.Client{
+		Transport: RoundTripFn(func(req *http.Request) *http.Response {
+			cr := certResponse{
+				Keys: []jwk{{
+					Kid: keyID,
+					N:   base64.RawURLEncoding.EncodeToString(pk.N.Bytes()),
+					E:   base64.RawURLEncoding.EncodeToString(new(big.Int).SetInt64(int64(pk.E)).Bytes()),
+				}},
+			}
+			b, err := json.Marshal(&cr)
+			require.NoError(t, err)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}
+		}),
+	}
+
+	// Empty audience must be rejected (no silent bypass).
+	v := NewValidator(context.Background(), testAppleSACertsURL, client, testIssuer)
+	_, err := v.Validate(context.Background(), idToken, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "audience is required")
+
+	// Mismatched audience must be rejected.
+	_, err = v.Validate(context.Background(), idToken, "other-audience")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "audience")
+
+	// Validator without allowed issuers must fail closed.
+	vNoIss := NewValidator(context.Background(), testAppleSACertsURL, client)
+	_, err = vNoIss.Validate(context.Background(), idToken, testAudience)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "allowed issuers")
+
+	// Mismatched issuer must be rejected.
+	vWrongIss := NewValidator(context.Background(), testAppleSACertsURL, client, "https://accounts.google.com")
+	_, err = vWrongIss.Validate(context.Background(), idToken, testAudience)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "issuer")
+}

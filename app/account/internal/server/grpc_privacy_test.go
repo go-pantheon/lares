@@ -153,7 +153,7 @@ func TestAccountGRPCPrivacy(t *testing.T) {
 	a := NewAdmission()
 	a.sli = newSLIRecorder(reg)
 
-	gs := NewGRPCServer(&conf.Server{Grpc: &conf.Server_GRPC{Addr: "127.0.0.1:0"}}, logger, adm, a)
+	gs := NewGRPCServerWithCallers(&conf.Server{Grpc: &conf.Server_GRPC{Addr: "127.0.0.1:0"}}, logger, adm, a, mustLoopbackAdminCallers(t))
 	gu, err := gs.Endpoint()
 	require.NoError(t, err)
 
