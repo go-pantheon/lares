@@ -84,3 +84,15 @@ func TestUsernameReadFailure(t *testing.T) {
 		t.Fatal("login misclassified a failed lookup")
 	}
 }
+
+func TestUsernameMissingHonorsCanceledContext(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	uc := AccountUseCase{usernamedo: domain.NewUsernameDomain(slog.Default(), usernameRepo{found: false})}
+	if _, err := uc.GetByUsernameAndPassword(ctx, "missing", "secret"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from dummy hash path, got %v", err)
+	}
+}

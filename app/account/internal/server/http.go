@@ -50,6 +50,7 @@ func NewHTTPServer(label *conf.Label, c *conf.Server, logger *slog.Logger,
 				tracing.Server(),
 				metrics.Server(),
 				logging.Server(httpLogger),
+				defaultAuthRateLimiterFromEnv().middleware(),
 			)),
 	}
 

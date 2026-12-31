@@ -17,7 +17,7 @@ import (
 
 const (
 	accountFields  = "zone, device, apple, google, facebook, username, password, register_ip, last_login_ip, default_color, channel, state"
-	accountColumns = "account_id, " + accountFields + ", created_at, updated_at"
+	accountColumns = "account_id, " + accountFields + ", session_version, created_at, updated_at"
 	selectAccount  = "SELECT " + accountColumns + " FROM public.accounts WHERE zone = $2 AND "
 	insertAccount  = "INSERT INTO public.accounts (" + accountFields + ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT "
 	returnAccount  = " DO NOTHING RETURNING " + accountColumns
@@ -54,7 +54,7 @@ func (d *accountData) scanAccount(row interface{ Scan(...any) error }, noRows er
 
 	err := row.Scan(&id, &a.Zone, &a.Device, &a.Apple, &a.Google, &a.Facebook, &a.Username,
 		&a.PasswordHash, &a.RegisterIp, &a.LastLoginIp, &a.DefaultColor, &a.Channel, &a.State,
-		&a.CreatedAt, &a.UpdatedAt)
+		&a.SessionVersion, &a.CreatedAt, &a.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, noRows
 	}
@@ -150,4 +150,25 @@ func (d *accountData) Create(ctx context.Context, a *domain.Account) (*domain.Ac
 		a.PasswordHash, a.RegisterIp, a.LastLoginIp, a.DefaultColor, a.Channel, a.State)
 
 	return d.scanAccount(row, domain.ErrIdentityConflict)
+}
+
+func (d *accountData) RevokeSessions(ctx context.Context, uid int64) (bool, error) {
+	id, err := d.accountID(uid)
+	if err != nil {
+		return false, err
+	}
+
+	result, err := d.db.ExecContext(ctx,
+		"UPDATE public.accounts SET session_version = session_version + 1, updated_at = CURRENT_TIMESTAMP WHERE account_id = $1 AND zone = $2",
+		id, d.zone)
+	if err != nil {
+		return false, xerrors.APIDBFailed("session revoke failed")
+	}
+
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, xerrors.APIDBFailed("session revoke result unknown")
+	}
+
+	return rows == 1, nil
 }

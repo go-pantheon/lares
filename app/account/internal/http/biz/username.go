@@ -37,10 +37,18 @@ func (uc *AccountUseCase) CreateByUsername(ctx context.Context, username, pwd, i
 	return acc, err
 }
 
+// Precomputed syntactically valid Argon2id hash (16 zero-byte salt, 32 zero-byte digest)
+// matching DefaultArgon2Params to equalize timing when a username does not exist.
+const dummyPasswordHash = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 func (uc *AccountUseCase) GetByUsernameAndPassword(ctx context.Context, name, pwd string) (*domain.Account, error) {
 	po, err := uc.usernamedo.GetAccountByUsername(ctx, name)
 	if err != nil {
 		if errors.Is(err, xerrors.ErrDBRecordNotFound) {
+			if _, hashErr := security.VerifyPasswordContext(ctx, pwd, dummyPasswordHash); errors.Is(hashErr, context.Canceled) || errors.Is(hashErr, context.DeadlineExceeded) {
+				return nil, hashErr
+			}
+
 			return nil, xerrors.ErrAPIAuthFailed
 		}
 

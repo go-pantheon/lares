@@ -107,6 +107,14 @@ func (s *AccountInterface) sessionAccount(ctx context.Context, encodedID, sessio
 		return nil, xerrors.APISessionIllegal("session account mismatch")
 	}
 
+	if account.State != 0 {
+		return nil, xerrors.APISessionIllegal("account disabled")
+	}
+
+	if ss.SessionVersion != account.SessionVersion {
+		return nil, xerrors.APISessionIllegal("session revoked")
+	}
+
 	return account, nil
 }
 

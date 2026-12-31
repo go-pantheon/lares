@@ -19,23 +19,24 @@ const (
 )
 
 type Account struct {
-	Id           int64
-	Zone         uint8
-	IdStr        string
-	Apple        string
-	Google       string
-	Facebook     string
-	Username     string
-	PasswordHash string
-	Salt         string
-	RegisterIp   string
-	LastLoginIp  string
-	DefaultColor string
-	Channel      int32
-	State        int32
-	Device       string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	Id             int64
+	Zone           uint8
+	IdStr          string
+	Apple          string
+	Google         string
+	Facebook       string
+	Username       string
+	PasswordHash   string
+	Salt           string
+	RegisterIp     string
+	LastLoginIp    string
+	DefaultColor   string
+	Channel        int32
+	State          int32
+	SessionVersion int64
+	Device         string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 var ErrIdentityConflict = errors.New("account identity already exists")
@@ -48,6 +49,7 @@ type AccountRepo interface {
 	GetByFacebook(ctx context.Context, facebook string) (*Account, error)
 	GetByUsername(ctx context.Context, name string) (*Account, error)
 	UpdatePasswordHash(ctx context.Context, id int64, passwordHash string) (bool, error)
+	RevokeSessions(ctx context.Context, id int64) (bool, error)
 }
 
 type AccountDomain struct {
@@ -70,6 +72,10 @@ func (do *AccountDomain) GetById(ctx context.Context, id int64) (*Account, error
 
 func (do *AccountDomain) Create(ctx context.Context, acc *Account) (*Account, error) {
 	return do.repo.Create(ctx, acc)
+}
+
+func (do *AccountDomain) RevokeSessions(ctx context.Context, id int64) (bool, error) {
+	return do.repo.RevokeSessions(ctx, id)
 }
 
 func getOrCreatePlatform(ctx context.Context, repo AccountRepo,

@@ -44,7 +44,7 @@ func TestAccountRowAndUID(t *testing.T) {
 		d := accountData{zone: zone}
 
 		for _, id := range []int64{1, 1000, 1001, xid.MaxGameID} {
-			row := accountRow{values: []any{id, zone, "device", "a", "g", "f", "u", "hash", "first", "last", "color", int32(2), int32(3), now, now.Add(time.Second)}}
+			row := accountRow{values: []any{id, zone, "device", "a", "g", "f", "u", "hash", "first", "last", "color", int32(2), int32(3), int64(4), now, now.Add(time.Second)}}
 
 			uid, err := xid.BuildUID(id, zone)
 			if err != nil {
@@ -52,7 +52,7 @@ func TestAccountRowAndUID(t *testing.T) {
 			}
 
 			want := domain.Account{Id: uid, Zone: zone, Device: "device", Apple: "a", Google: "g", Facebook: "f", Username: "u",
-				PasswordHash: "hash", RegisterIp: "first", LastLoginIp: "last", DefaultColor: "color", Channel: 2, State: 3, CreatedAt: now, UpdatedAt: now.Add(time.Second)}
+				PasswordHash: "hash", RegisterIp: "first", LastLoginIp: "last", DefaultColor: "color", Channel: 2, State: 3, SessionVersion: 4, CreatedAt: now, UpdatedAt: now.Add(time.Second)}
 
 			got, err := d.scanAccount(row, xerrors.ErrDBRecordNotFound)
 			if err != nil || got == nil || *got != want {

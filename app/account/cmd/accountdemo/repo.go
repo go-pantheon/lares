@@ -148,3 +148,18 @@ func (r *memoryRepo) UpdatePasswordHash(_ context.Context, id int64, passwordHas
 
 	return true, nil
 }
+
+func (r *memoryRepo) RevokeSessions(_ context.Context, id int64) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	acc, ok := r.byUID[id]
+	if !ok {
+		return false, nil
+	}
+
+	acc.SessionVersion++
+	acc.UpdatedAt = time.Now()
+
+	return true, nil
+}

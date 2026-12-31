@@ -38,3 +38,7 @@ func NewAccountUseCase(logger *slog.Logger, acc *domain.AccountDomain,
 func (uc *AccountUseCase) GetById(ctx context.Context, id int64) (*domain.Account, error) {
 	return uc.accountdo.GetById(ctx, id)
 }
+
+func (uc *AccountUseCase) RevokeSessions(ctx context.Context, id int64) (bool, error) {
+	return uc.accountdo.RevokeSessions(ctx, id)
+}

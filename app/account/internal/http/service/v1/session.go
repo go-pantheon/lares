@@ -1,7 +1,9 @@
 package v1
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -78,6 +80,15 @@ func (s *AccountInterface) genToken(account *domain.Account) (token string, expi
 	return token, expiredTime, nil
 }
 
+var sessionV2Prefix = []byte("PSV2:")
+
+type sessionToken struct {
+	AccountId      int64  `json:"account_id"`
+	Timeout        int64  `json:"timeout"`
+	Key            string `json:"key"`
+	SessionVersion int64  `json:"session_version"`
+}
+
 func genSession(account *domain.Account) (session string, expiredTime int64, err error) {
 	rand, err := xrand.RandAlphaNumString(RandLength)
 	if err != nil {
@@ -86,18 +97,23 @@ func genSession(account *domain.Account) (session string, expiredTime int64, err
 
 	expiredTime = time.Now().Add(SessionExpiredDuration).Unix()
 
-	p := &v1.Session{
-		AccountId: account.Id,
-		Timeout:   expiredTime,
-		Key:       rand,
+	p := &sessionToken{
+		AccountId:      account.Id,
+		Timeout:        expiredTime,
+		Key:            rand,
+		SessionVersion: account.SessionVersion,
 	}
 
-	bytes, err := proto.Marshal(p)
+	payload, err := json.Marshal(p)
 	if err != nil {
 		return "", 0, errors.Wrapf(err, "session encode failed")
 	}
 
-	session, err = security.EncryptSession(bytes)
+	raw := make([]byte, len(sessionV2Prefix)+len(payload))
+	copy(raw, sessionV2Prefix)
+	copy(raw[len(sessionV2Prefix):], payload)
+
+	session, err = security.EncryptSession(raw)
 	if err != nil {
 		return "", 0, errors.Wrapf(err, "session encrypt failed")
 	}
@@ -105,16 +121,31 @@ func genSession(account *domain.Account) (session string, expiredTime int64, err
 	return session, expiredTime, nil
 }
 
-func unmarshalSession(secret string) (session *v1.Session, err error) {
+func unmarshalSession(secret string) (session *sessionToken, err error) {
 	org, err := security.DecryptSession(secret)
 	if err != nil {
 		return nil, errors.Wrapf(err, "session decrypt failed")
 	}
 
-	session = &v1.Session{}
-	if err = proto.Unmarshal(org, session); err != nil {
+	if bytes.HasPrefix(org, sessionV2Prefix) {
+		session = &sessionToken{}
+		if err = json.Unmarshal(org[len(sessionV2Prefix):], session); err != nil {
+			return nil, errors.Wrapf(err, "session decode failed")
+		}
+
+		return session, nil
+	}
+
+	// Backward compatibility with unexpired legacy protobuf v1.Session tokens (SessionVersion == 0).
+	legacy := &v1.Session{}
+	if err = proto.Unmarshal(org, legacy); err != nil {
 		return nil, errors.Wrapf(err, "session decode failed")
 	}
 
-	return session, nil
+	return &sessionToken{
+		AccountId:      legacy.AccountId,
+		Timeout:        legacy.Timeout,
+		Key:            legacy.Key,
+		SessionVersion: 0,
+	}, nil
 }

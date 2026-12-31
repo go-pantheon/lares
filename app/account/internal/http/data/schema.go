@@ -248,6 +248,7 @@ SELECT NOT has_database_privilege(current_database(), 'CREATE,TEMP')
    AND NOT has_table_privilege('public.accounts', 'DELETE,TRUNCATE,TRIGGER,REFERENCES')
    AND NOT has_sequence_privilege('public.accounts_account_id_seq', 'UPDATE')
    AND has_column_privilege('public.accounts', 'password', 'UPDATE')
+   AND has_column_privilege('public.accounts', 'session_version', 'UPDATE')
    AND has_column_privilege('public.accounts', 'updated_at', 'UPDATE')
    AND has_sequence_privilege('public.accounts_account_id_seq', 'SELECT')`
 
@@ -267,6 +268,7 @@ CREATE TABLE public.accounts (
     default_color text NOT NULL DEFAULT '',
     channel integer NOT NULL DEFAULT 0,
     state integer NOT NULL DEFAULT 0,
+    session_version bigint NOT NULL DEFAULT 0,
     created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (account_id > 0 AND account_id <= %[2]d)
@@ -275,7 +277,7 @@ CREATE UNIQUE INDEX accounts_username_uidx ON public.accounts (username) WHERE u
 CREATE UNIQUE INDEX accounts_apple_uidx ON public.accounts (apple) WHERE apple <> '';
 CREATE UNIQUE INDEX accounts_google_uidx ON public.accounts (google) WHERE google <> '';
 CREATE UNIQUE INDEX accounts_facebook_uidx ON public.accounts (facebook) WHERE facebook <> '';
-GRANT SELECT, INSERT, UPDATE (password, updated_at) ON public.accounts TO pantheon;
+GRANT SELECT, INSERT, UPDATE (password, session_version, updated_at) ON public.accounts TO pantheon;
 GRANT SELECT ON SEQUENCE public.accounts_account_id_seq TO pantheon;`, firstAccountID, xid.MaxGameID, zone)
 }
 
@@ -298,16 +300,17 @@ WITH columns AS (
     WHERE i.indrelid = 'public.accounts'::regclass
 )
 SELECT
-    (SELECT count(*) = 15 AND count(*) FILTER (WHERE
+    (SELECT count(*) = 16 AND count(*) FILTER (WHERE
         attnotnull AND attgenerated = '' AND atttypmod = -1
         AND (attidentity = 'd' AND attname = 'account_id' AND atttypid = 'bigint'::regtype AND def IS NULL
         OR attidentity = '' AND CASE
             WHEN attname = 'zone' THEN atttypid = 'smallint'::regtype AND def IS NULL
             WHEN attname IN ('channel','state') THEN atttypid = 'integer'::regtype AND def = '0'
+            WHEN attname = 'session_version' THEN atttypid = 'bigint'::regtype AND def = '0'
             WHEN attname IN ('created_at','updated_at') THEN atttypid = 'timestamptz'::regtype AND def = 'CURRENT_TIMESTAMP'
             WHEN attname IN ('device','apple','google','facebook','username','password','register_ip','last_login_ip','default_color')
                 THEN atttypid = 'text'::regtype AND attcollation = 'pg_catalog."default"'::regcollation AND def = $def$''::text$def$
-            ELSE false END)) = 15 FROM columns),
+            ELSE false END)) = 16 FROM columns),
     EXISTS (SELECT FROM pg_class WHERE oid = 'public.accounts'::regclass
             AND relkind = 'r' AND relpersistence = 'p' AND NOT relrowsecurity AND NOT relhassubclass AND NOT relhasrules)
     AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'public.accounts'::regclass AND NOT tgisinternal),
