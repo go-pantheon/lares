@@ -72,6 +72,14 @@ func NewGoogleDomain(logger *slog.Logger, label *conf.Label, c *conf.Platform, r
 	return do, nil
 }
 
+func googleIssuerAllowed(issuer string, cfg *conf.Google) bool {
+	if issuer == "" || cfg == nil {
+		return false
+	}
+
+	return issuer == cfg.Iss1 || issuer == cfg.Iss2
+}
+
 func (do *GoogleDomain) RequestPlatformId(ctx context.Context, token string) (string, error) {
 	if profile.IsDev() {
 		return "", xerrors.APIPlatformAuthFailed("google token check is disabled in dev mode")
@@ -88,7 +96,7 @@ func (do *GoogleDomain) RequestPlatformId(ctx context.Context, token string) (st
 		return "", xerrors.APIPlatformAuthFailed("aud error")
 	}
 
-	if info.Issuer != do.conf.Iss1 && info.Issuer != do.conf.Iss2 {
+	if !googleIssuerAllowed(info.Issuer, do.conf) {
 		return "", xerrors.APIPlatformAuthFailed("iss error")
 	}
 

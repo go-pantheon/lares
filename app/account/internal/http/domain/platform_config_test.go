@@ -84,4 +84,10 @@ func TestPlatformConfigNonDevValidation(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+
+	// Empty issuer is always rejected even when Iss2 is unset.
+	cfgOneIss := &conf.Google{Aud: "google-aud", Iss1: "https://accounts.google.com"}
+	require.False(t, googleIssuerAllowed("", cfgOneIss))
+	require.False(t, googleIssuerAllowed("https://evil.example", cfgOneIss))
+	require.True(t, googleIssuerAllowed("https://accounts.google.com", cfgOneIss))
 }
